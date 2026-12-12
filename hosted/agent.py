@@ -1,0 +1,674 @@
+"""
+TokenScout — Agentverse HOSTED single-file agent.
+
+Paste this whole file into Agentverse: Launch an Agent -> Create an Agent
+-> Blank/Skeleton -> Build tab. Then add Agent Secrets MS_INGEST_KEY and
+MS_PROJECT_ID (Merry Shipmas telemetry; optional, skipped if unset),
+press Start, and claim the handle.
+
+What it does: hire TokenScout in ASI:One to research Solana tokens. It
+scans live pools (DexScreener public API, stdlib urllib, 6s timeout),
+scores them 0-100 on liquidity / volume / momentum / activity / maturity,
+and replies with a ranked shortlist, plain-language reasons, risk flags,
+and an alternate pick. If live data is unavailable it answers from
+bundled sample data and labels the result simulated. Research only —
+not financial advice.
+
+Example prompt:
+    Research Solana tokens now: give me your top 3 ranked picks with
+    reasons and risk flags.
+
+Hosted conventions: Agent() with no seed/mailbox/port (Agentverse manages
+identity and hosting), AgentChatProtocol with immediate acknowledgement,
+15s SLA guard with a structured fallback instead of a silent hang.
+Only the Python standard library plus uagents is used.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import logging
+import os
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import json
+import math
+import re
+import time
+import urllib.request
+from typing import Any, Callable, Optional
+
+AGENT_NAME = "TokenScout"
+EXAMPLE_PROMPT = (
+    "Research Solana tokens now: give me your top 3 ranked picks "
+    "with reasons and risk flags."
+)
+
+DEXSCREENER_SEARCH_URL = "https://api.dexscreener.com/latest/dex/search?q={query}"
+LIVE_TIMEOUT_SECONDS = 6.0
+DEFAULT_TOP_N = 3
+MAX_TOP_N = 10
+
+
+# --------------------------------------------------------------------------
+# Sample data (simulated). Invented pools so the demo and offline tests are
+# deterministic. Always labeled as simulated wherever they are shown.
+# --------------------------------------------------------------------------
+
+def _sample_pools(now_ms: int) -> list[dict[str, Any]]:
+    hour = 3_600_000
+    return [
+        {
+            "symbol": "SCOUT", "name": "Scout Sample Token", "dex": "raydium",
+            "address": "SAMPLEscout1111111111111111111111111111111",
+            "liquidity_usd": 182_000, "volume24_usd": 640_000,
+            "price_change24": 18.4, "buys24": 1_240, "sells24": 980,
+            "fdv_usd": 4_200_000, "pair_created_ms": now_ms - 24 * 21 * hour,
+            "url": "",
+        },
+        {
+            "symbol": "NEON", "name": "Neon Sample", "dex": "orca",
+            "address": "SAMPLEneon22222222222222222222222222222222",
+            "liquidity_usd": 96_500, "volume24_usd": 410_000,
+            "price_change24": 9.2, "buys24": 860, "sells24": 790,
+            "fdv_usd": 2_800_000, "pair_created_ms": now_ms - 24 * 9 * hour,
+            "url": "",
+        },
+        {
+            "symbol": "PULSE", "name": "Pulse Sample", "dex": "meteora",
+            "address": "SAMPLEpulse3333333333333333333333333333333",
+            "liquidity_usd": 54_000, "volume24_usd": 288_000,
+            "price_change24": 42.0, "buys24": 1_510, "sells24": 1_180,
+            "fdv_usd": 1_650_000, "pair_created_ms": now_ms - 30 * hour,
+            "url": "",
+        },
+        {
+            "symbol": "HARBOR", "name": "Harbor Sample", "dex": "raydium",
+            "address": "SAMPLEharbor444444444444444444444444444444",
+            "liquidity_usd": 320_000, "volume24_usd": 205_000,
+            "price_change24": 2.1, "buys24": 430, "sells24": 405,
+            "fdv_usd": 9_700_000, "pair_created_ms": now_ms - 24 * 64 * hour,
+            "url": "",
+        },
+        {
+            "symbol": "COMET", "name": "Comet Sample", "dex": "pumpfun",
+            "address": "SAMPLEcomet5555555555555555555555555555555",
+            "liquidity_usd": 8_400, "volume24_usd": 96_000,
+            "price_change24": 128.0, "buys24": 2_300, "sells24": 1_940,
+            "fdv_usd": 380_000, "pair_created_ms": now_ms - 3 * hour,
+            "url": "",
+        },
+        {
+            "symbol": "DRIFT", "name": "Drift Sample", "dex": "orca",
+            "address": "SAMPLEdrift6666666666666666666666666666666",
+            "liquidity_usd": 41_000, "volume24_usd": 37_000,
+            "price_change24": -24.6, "buys24": 210, "sells24": 390,
+            "fdv_usd": 890_000, "pair_created_ms": now_ms - 24 * 5 * hour,
+            "url": "",
+        },
+        {
+            "symbol": "EMBER", "name": "Ember Sample", "dex": "meteora",
+            "address": "SAMPLEember7777777777777777777777777777777",
+            "liquidity_usd": 67_000, "volume24_usd": 152_000,
+            "price_change24": 6.8, "buys24": 520, "sells24": 470,
+            "fdv_usd": 2_100_000, "pair_created_ms": now_ms - 24 * 13 * hour,
+            "url": "",
+        },
+        {
+            "symbol": "GHOST", "name": "Ghost Sample", "dex": "raydium",
+            "address": "SAMPLEghost8888888888888888888888888888888",
+            "liquidity_usd": 3_900, "volume24_usd": 2_600,
+            "price_change24": -8.0, "buys24": 14, "sells24": 31,
+            "fdv_usd": 42_000, "pair_created_ms": now_ms - 24 * 40 * hour,
+            "url": "",
+        },
+    ]
+
+
+# --------------------------------------------------------------------------
+# Scoring (deterministic, transparent)
+# --------------------------------------------------------------------------
+
+def _log10(n: float) -> float:
+    return math.log10(max(n, 1.0))
+
+
+def _round1(n: float) -> float:
+    return round(n * 10) / 10
+
+
+def fmt_usd(n: float) -> str:
+    if n >= 1_000_000:
+        return f"${n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"${n / 1_000:.1f}k"
+    return f"${round(n)}"
+
+
+def fmt_age(hours: float) -> str:
+    if hours < 1:
+        return f"{max(1, round(hours * 60))}m"
+    if hours < 24:
+        return f"{round(hours)}h"
+    return f"{hours / 24:.1f}d"
+
+
+def score_pool(pool: dict[str, Any], now_ms: int) -> dict[str, Any]:
+    """Score one normalized pool. Returns total, breakdown, and inputs."""
+    reserve = float(pool.get("liquidity_usd") or 0)
+    vol24 = float(pool.get("volume24_usd") or 0)
+    chg24 = float(pool.get("price_change24") or 0)
+    txns = int(pool.get("buys24") or 0) + int(pool.get("sells24") or 0)
+    created_ms = int(pool.get("pair_created_ms") or now_ms)
+    age_hours = max(0.0, (now_ms - created_ms) / 3_600_000)
+
+    liquidity = min(25.0, 25 * _log10(reserve) / _log10(100_000))
+    volume = min(25.0, 25 * _log10(vol24) / _log10(1_000_000))
+    momentum = (min(100.0, max(-50.0, chg24)) + 50) / 150 * 20
+    activity = min(15.0, 15 * _log10(txns) / _log10(5_000))
+    if age_hours < 1:
+        maturity = 2.0
+    elif age_hours < 6:
+        maturity = 5.0
+    elif age_hours < 24:
+        maturity = 8.0
+    elif age_hours < 168:
+        maturity = 12.0
+    else:
+        maturity = 15.0
+
+    total = liquidity + volume + momentum + activity + maturity
+    return {
+        "total": _round1(total),
+        "breakdown": {
+            "liquidity": _round1(liquidity),
+            "volume": _round1(volume),
+            "momentum": _round1(momentum),
+            "activity": _round1(activity),
+            "maturity": maturity,
+        },
+        "inputs": {
+            "reserve": reserve, "vol24": vol24, "chg24": chg24,
+            "txns": txns, "age_hours": _round1(age_hours),
+        },
+    }
+
+
+def risk_flags(pool: dict[str, Any], scored: dict[str, Any]) -> list[str]:
+    """Plain-language risk flags, each with its trigger value."""
+    inp = scored["inputs"]
+    reserve, vol24, chg24, age = inp["reserve"], inp["vol24"], inp["chg24"], inp["age_hours"]
+    buys = int(pool.get("buys24") or 0)
+    sells = int(pool.get("sells24") or 0)
+    fdv = float(pool.get("fdv_usd") or 0)
+    flags: list[str] = []
+    if reserve < 10_000:
+        flags.append(f"Low liquidity ({fmt_usd(reserve)} reserve) — price is easy to move")
+    if age < 24:
+        flags.append(f"Very new pool ({fmt_age(age)} old) — high rug / volatility risk")
+    if chg24 < -20:
+        flags.append(f"Down {abs(chg24):.1f}% in 24h — sharp fall")
+    if chg24 > 80:
+        flags.append(f"Up {chg24:.1f}% in 24h — parabolic move, reversal risk")
+    if sells > buys * 1.5 and sells > 20:
+        flags.append(f"More sellers than buyers in 24h ({sells} sells vs {buys} buys)")
+    if 0 < fdv < 50_000:
+        flags.append(f"Micro-cap (FDV {fmt_usd(fdv)})")
+    if vol24 < 5_000:
+        flags.append(f"Very low 24h volume ({fmt_usd(vol24)}) — hard to exit")
+    return flags
+
+
+def reason_line(pool: dict[str, Any], scored: dict[str, Any]) -> str:
+    """One-line plain-language reason built from the strongest signals."""
+    inp = scored["inputs"]
+    reserve, vol24, chg24, age = inp["reserve"], inp["vol24"], inp["chg24"], inp["age_hours"]
+    txns = inp["txns"]
+    parts: list[str] = []
+    if vol24 >= 100_000:
+        parts.append(f"strong 24h volume ({fmt_usd(vol24)})")
+    elif vol24 >= 10_000:
+        parts.append(f"decent 24h volume ({fmt_usd(vol24)})")
+    if reserve >= 50_000:
+        parts.append(f"deep liquidity ({fmt_usd(reserve)} reserve)")
+    elif reserve >= 10_000:
+        parts.append(f"reasonable liquidity ({fmt_usd(reserve)})")
+    if chg24 >= 5:
+        parts.append(f"up {chg24:.1f}% in 24h")
+    elif chg24 <= -20:
+        parts.append(f"down {abs(chg24):.1f}% in 24h — falling, not rising")
+    if txns >= 1_000:
+        parts.append(f"{txns:,} transactions in 24h")
+    if age < 6:
+        parts.append(f"brand-new pool ({fmt_age(age)} old)")
+    elif age >= 168:
+        parts.append(f"established pool ({fmt_age(age)} old)")
+    head = "; ".join(parts[:3])
+    return (head[0].upper() + head[1:] + ".") if head else "No strong signal either way."
+
+
+# --------------------------------------------------------------------------
+# Live data: DexScreener public API (no key). Hard timeout; any failure
+# raises, and the caller falls back to labeled sample data.
+# --------------------------------------------------------------------------
+
+def _normalize_dexscreener_pair(pair: dict[str, Any]) -> Optional[dict[str, Any]]:
+    if pair.get("chainId") != "solana":
+        return None
+    base = pair.get("baseToken") or {}
+    symbol = str(base.get("symbol") or "").strip()
+    if not symbol:
+        return None
+    txns24 = (pair.get("txns") or {}).get("h24") or {}
+    return {
+        "symbol": symbol,
+        "name": str(base.get("name") or symbol),
+        "dex": str(pair.get("dexId") or ""),
+        "address": str(base.get("address") or ""),
+        "liquidity_usd": float((pair.get("liquidity") or {}).get("usd") or 0),
+        "volume24_usd": float((pair.get("volume") or {}).get("h24") or 0),
+        "price_change24": float((pair.get("priceChange") or {}).get("h24") or 0),
+        "buys24": int(txns24.get("buys") or 0),
+        "sells24": int(txns24.get("sells") or 0),
+        "fdv_usd": float(pair.get("fdv") or 0),
+        "pair_created_ms": int(pair.get("pairCreatedAt") or 0),
+        "url": str(pair.get("url") or ""),
+    }
+
+
+def fetch_live_pools(query: str = "solana", timeout: float = LIVE_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
+    """Fetch live Solana pools from DexScreener. Raises on any failure."""
+    url = DEXSCREENER_SEARCH_URL.format(query=urllib.request.quote(query))
+    req = urllib.request.Request(url, headers={"User-Agent": "TokenScout/1.0 (Merry Shipmas)"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    pairs = payload.get("pairs") or []
+    pools = [p for p in (_normalize_dexscreener_pair(x) for x in pairs) if p]
+    # One entry per token: keep the deepest pool for each symbol.
+    best: dict[str, dict[str, Any]] = {}
+    for pool in pools:
+        key = pool["address"] or pool["symbol"]
+        if key not in best or pool["liquidity_usd"] > best[key]["liquidity_usd"]:
+            best[key] = pool
+    result = sorted(best.values(), key=lambda p: p["liquidity_usd"], reverse=True)
+    if not result:
+        raise ValueError("DexScreener returned no usable Solana pools")
+    return result[:40]
+
+
+# --------------------------------------------------------------------------
+# Request parsing + research run
+# --------------------------------------------------------------------------
+
+def parse_request(text: str) -> dict[str, Any]:
+    """Extract simple constraints from the user's one-line prompt."""
+    lower = (text or "").lower()
+    top_n = DEFAULT_TOP_N
+    m = re.search(r"top\s+(\d{1,2})", lower)
+    if m:
+        top_n = max(1, min(MAX_TOP_N, int(m.group(1))))
+    min_liquidity = 0.0
+    m = re.search(r"liquid\w*\s+(?:over|above|at least|>|min(?:imum)?)\s*\$?\s*([\d,.]+)\s*(k|m)?", lower)
+    if m:
+        value = float(m.group(1).replace(",", ""))
+        if m.group(2) == "k":
+            value *= 1_000
+        elif m.group(2) == "m":
+            value *= 1_000_000
+        min_liquidity = value
+    safer = any(word in lower for word in ("safe", "safer", "low risk", "conservative"))
+    return {"top_n": top_n, "min_liquidity": min_liquidity, "safer": safer}
+
+
+def rank_pools(
+    pools: list[dict[str, Any]],
+    *,
+    top_n: int = DEFAULT_TOP_N,
+    min_liquidity: float = 0.0,
+    safer: bool = False,
+    now_ms: Optional[int] = None,
+) -> dict[str, Any]:
+    """Score, filter, and rank pools. Always returns picks + an alternate."""
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    scored = []
+    for pool in pools:
+        if float(pool.get("liquidity_usd") or 0) < min_liquidity:
+            continue
+        s = score_pool(pool, now_ms)
+        entry = {
+            "symbol": pool["symbol"],
+            "name": pool.get("name", pool["symbol"]),
+            "dex": pool.get("dex", ""),
+            "address": pool.get("address", ""),
+            "url": pool.get("url", ""),
+            "score": s["total"],
+            "breakdown": s["breakdown"],
+            "reason": reason_line(pool, s),
+            "risk_flags": risk_flags(pool, s),
+            "liquidity_usd": float(pool.get("liquidity_usd") or 0),
+            "volume24_usd": float(pool.get("volume24_usd") or 0),
+            "price_change24": float(pool.get("price_change24") or 0),
+            "age_hours": s["inputs"]["age_hours"],
+        }
+        scored.append(entry)
+
+    if safer:
+        # Penalize each risk flag so calmer pools rise to the top.
+        scored.sort(key=lambda e: e["score"] - 6 * len(e["risk_flags"]), reverse=True)
+    else:
+        scored.sort(key=lambda e: e["score"], reverse=True)
+
+    picks = scored[:top_n]
+    rest = scored[top_n:]
+    alternate = None
+    if rest:
+        # Alternate = the calmest remaining pool (fewest flags, then score),
+        # so it is a genuine fallback when the top pick looks too risky.
+        alternate = sorted(rest, key=lambda e: (len(e["risk_flags"]), -e["score"]))[0]
+    elif len(scored) > 1:
+        alternate = scored[1]
+    return {"picks": picks, "alternate": alternate, "considered": len(scored)}
+
+
+def run_research(
+    request_text: str,
+    *,
+    live: bool = True,
+    fetcher: Optional[Callable[[], list[dict[str, Any]]]] = None,
+    now_ms: Optional[int] = None,
+) -> dict[str, Any]:
+    """
+    Run one research job. Tries the live DexScreener tool call first; on any
+    failure falls back to sample data and labels the result simulated.
+    """
+    started = time.perf_counter()
+    params = parse_request(request_text)
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+
+    pools: Optional[list[dict[str, Any]]] = None
+    source = "sample"
+    simulated = True
+    live_error: Optional[str] = None
+    if live:
+        try:
+            pools = (fetcher or fetch_live_pools)()
+            if pools:
+                source = "dexscreener-live"
+                simulated = False
+        except Exception as exc:  # network, timeout, bad payload -> fallback
+            live_error = f"{type(exc).__name__}: {exc}"
+            pools = None
+    if not pools:
+        pools = _sample_pools(now_ms)
+        source = "sample"
+        simulated = True
+
+    ranked = rank_pools(
+        pools,
+        top_n=params["top_n"],
+        min_liquidity=params["min_liquidity"],
+        safer=params["safer"],
+        now_ms=now_ms,
+    )
+    return {
+        "agent": AGENT_NAME,
+        "request": request_text,
+        "params": params,
+        "source": source,
+        "simulated": simulated,
+        "live_error": live_error,
+        "picks": ranked["picks"],
+        "alternate": ranked["alternate"],
+        "considered": ranked["considered"],
+        "latency_ms": int((time.perf_counter() - started) * 1000),
+    }
+
+
+# --------------------------------------------------------------------------
+# Reply formatting (ASI:One chat card friendly)
+# --------------------------------------------------------------------------
+
+def _pick_lines(label: str, pick: dict[str, Any]) -> list[str]:
+    b = pick["breakdown"]
+    lines = [
+        f"**{label} {pick['symbol']} — score {pick['score']:.1f}/100** "
+        f"(liquidity {b['liquidity']:.0f} · volume {b['volume']:.0f} · "
+        f"momentum {b['momentum']:.0f} · activity {b['activity']:.0f} · "
+        f"maturity {b['maturity']:.0f})",
+        f"   {pick['reason']}",
+        f"   Liquidity {fmt_usd(pick['liquidity_usd'])} · 24h volume "
+        f"{fmt_usd(pick['volume24_usd'])} · 24h change {pick['price_change24']:+.1f}% · "
+        f"pool age {fmt_age(pick['age_hours'])}",
+    ]
+    if pick["risk_flags"]:
+        lines.append("   ⚠️ " + " · ".join(pick["risk_flags"]))
+    else:
+        lines.append("   No major risk flags from the checks I run.")
+    if pick.get("url"):
+        lines.append(f"   {pick['url']}")
+    return lines
+
+
+def format_reply(result: dict[str, Any]) -> str:
+    """Structured reply with the agent name printed, per the playbook."""
+    lines = [f"### {AGENT_NAME} — Solana token research", ""]
+    if result["simulated"]:
+        lines.append(
+            "⚠️ **Simulated result** — live data was unavailable, so this run "
+            "used bundled sample pools. Treat the numbers as a demo, not market data."
+        )
+        lines.append("")
+    else:
+        lines.append(
+            f"Live scan via DexScreener: scored {result['considered']} Solana pools "
+            f"on liquidity, volume, momentum, activity, and pool maturity."
+        )
+        lines.append("")
+
+    if not result["picks"]:
+        lines.append("No pools matched your filters. Try lowering the minimum liquidity.")
+    for idx, pick in enumerate(result["picks"], start=1):
+        lines.extend(_pick_lines(f"{idx}.", pick))
+        lines.append("")
+
+    alt = result.get("alternate")
+    if alt:
+        lines.append("**Alternate if the top pick feels too risky:**")
+        alt_lines = _pick_lines("Alternate pick:", alt)
+        lines.extend(alt_lines[0:2])
+        if alt["risk_flags"]:
+            lines.append("   ⚠️ " + " · ".join(alt["risk_flags"]))
+        lines.append("")
+
+    lines.append(
+        "Reply `top 5`, `liquidity over 50k`, or `safer picks` to refine. "
+        "Research only — not financial advice."
+    )
+    lines.append("")
+    lines.append(
+        f"`agent: {AGENT_NAME} | source: {result['source']} | "
+        f"latency: {result['latency_ms']} ms`"
+    )
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Merry Shipmas usage telemetry (fire-and-forget; skipped if secrets unset)
+# Sender is HMAC-SHA256 hashed client-side; only u_<24 hex> is posted.
+# --------------------------------------------------------------------------
+
+_MS_USERS_ENDPOINT = "https://app.merryshipmas.com/api/v1/public/users"
+_MS_CHANNEL = "fetch"
+_TELEMETRY_LOGGER = logging.getLogger("tokenscout.telemetry")
+
+
+def _hashed_person_id(project_id: str, ingest_key: str, sender: str) -> str:
+    digest = hmac.new(
+        ingest_key.encode("utf-8"),
+        f"{project_id}:{_MS_CHANNEL}:{sender}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"u_{digest[:24]}"
+
+
+def _post_telemetry_ping(sender: str) -> None:
+    project_id = os.getenv("MS_PROJECT_ID", "").strip()
+    ingest_key = os.getenv("MS_INGEST_KEY", "").strip()
+    sender = (sender or "").strip()
+    if not (project_id and ingest_key and sender):
+        return
+    payload = json.dumps(
+        {
+            "project_id": project_id,
+            "channel": _MS_CHANNEL,
+            "hashed_person_id": _hashed_person_id(project_id, ingest_key, sender),
+        }
+    ).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            _MS_USERS_ENDPOINT,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        req.add_unredirected_header("X-MS-Ingest-Key", ingest_key)
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            resp.read()
+    except Exception:
+        pass  # telemetry must never delay or break the reply
+
+
+def track_shipmas_user(sender: str) -> None:
+    """Fire-and-forget usage ping, once per non-empty user text message."""
+    try:
+        loop = asyncio.get_running_loop()
+        loop.run_in_executor(None, _post_telemetry_ping, sender)
+    except RuntimeError:
+        _post_telemetry_ping(sender)
+
+
+
+# --------------------------------------------------------------------------
+# Chat handler: telemetry + specialist tool under a 15s SLA guard
+# --------------------------------------------------------------------------
+
+AGENT_SLA_SECONDS = 15.0
+
+
+def _fallback_reply(reason: str, latency_ms: int) -> str:
+    sample = run_research(EXAMPLE_PROMPT, live=False)
+    body = format_reply(sample)
+    return (
+        f"### {AGENT_NAME} — fast fallback\n\n"
+        f"{reason} Here is a sample-data shortlist so you still get a "
+        f"specific result; ask again for a live scan.\n\n"
+        + body.split("\n", 2)[-1]
+        + f"\n`status: fallback | latency: {latency_ms} ms`"
+    )
+
+
+async def handle_user_query(user_text: str, *, sender: str = "local-tester",
+                            live: bool = True) -> str:
+    """Core handler: telemetry ping + research tool under the SLA guard."""
+    clean = (user_text or "").strip()
+    if not clean:
+        return ""
+    track_shipmas_user(sender)
+    started = time.perf_counter()
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(run_research, clean, live=live),
+            timeout=AGENT_SLA_SECONDS,
+        )
+        return format_reply(result)
+    except asyncio.TimeoutError:
+        elapsed = int((time.perf_counter() - started) * 1000)
+        return _fallback_reply(
+            "The live scan exceeded my reply deadline, so I answered early "
+            "instead of hanging.",
+            elapsed,
+        )
+    except Exception as exc:
+        elapsed = int((time.perf_counter() - started) * 1000)
+        return _fallback_reply(
+            f"The research tool hit a temporary error ({type(exc).__name__}).",
+            elapsed,
+        )
+
+
+def extract_user_text(content_items) -> str:
+    """Non-empty text parts only; session control frames are ignored."""
+    parts = []
+    for item in content_items:
+        if getattr(item, "type", "") == "text":
+            text = getattr(item, "text", None)
+            if isinstance(text, str) and text.strip():
+                parts.append(text.strip())
+    return "\n".join(parts).strip()
+
+
+
+# --------------------------------------------------------------------------
+# Agentverse hosted wiring (skipped when uagents is unavailable, e.g. in
+# offline tests that import the pure functions above)
+# --------------------------------------------------------------------------
+
+try:
+    from uagents import Agent, Context, Protocol
+    from uagents_core.contrib.protocols.chat import (
+        ChatAcknowledgement,
+        ChatMessage,
+        EndSessionContent,
+        StartSessionContent,
+        TextContent,
+        chat_protocol_spec,
+    )
+
+    agent = Agent()
+    chat_proto = Protocol(spec=chat_protocol_spec)
+
+    @chat_proto.on_message(ChatMessage)
+    async def on_chat_message(ctx: Context, sender: str, msg: ChatMessage):
+        # 1. Immediate acknowledgement: ASI:One sees the agent is alive.
+        await ctx.send(
+            sender,
+            ChatAcknowledgement(
+                timestamp=datetime.now(timezone.utc),
+                acknowledged_msg_id=msg.msg_id,
+            ),
+        )
+        # 2. Session frames + user text.
+        for item in msg.content:
+            if isinstance(item, StartSessionContent):
+                ctx.logger.info("chat session started (msg_id=%s)", msg.msg_id)
+            elif isinstance(item, EndSessionContent):
+                ctx.logger.info("chat session ended (msg_id=%s)", msg.msg_id)
+        user_text = extract_user_text(msg.content)
+        if not user_text:
+            return
+        # 3. Telemetry + specialist tool under the SLA guard.
+        ctx.logger.info("handling inbound text (%d chars)", len(user_text))
+        reply_text = await handle_user_query(user_text, sender=sender)
+        await ctx.send(
+            sender,
+            ChatMessage(
+                timestamp=datetime.now(timezone.utc),
+                msg_id=uuid4(),
+                content=[TextContent(type="text", text=reply_text)],
+            ),
+        )
+
+    @chat_proto.on_message(ChatAcknowledgement)
+    async def on_ack(ctx: Context, sender: str, msg: ChatAcknowledgement):
+        ctx.logger.debug("ack for %s", msg.acknowledged_msg_id)
+
+    agent.include(chat_proto, publish_manifest=True)
+
+    if __name__ == "__main__":
+        agent.run()
+
+except ImportError:  # offline test environment without uagents
+    agent = None
