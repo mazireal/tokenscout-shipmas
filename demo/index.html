@@ -30,6 +30,16 @@
   .meta, .flags { color: #9fb3c8; font-size: 14px; margin: 4px 0; }
   .flags { color: #fca5a5; }
   .alt { background: #0e2a24; border: 1px solid #134e4a; border-radius: 8px; padding: 12px; }
+  .row { display: grid; gap: 6px; margin: 6px 0;
+         grid-template-columns: 1.2fr 1fr 1fr .8fr .7fr .7fr .8fr auto; }
+  .row.head { color: #9fb3c8; font-size: 12px; font-weight: 700; }
+  .row input { padding: 7px 8px; font-size: 13px; }
+  .row button, button.ghost { background: #1e293b; color: #e6edf7;
+    border: 1px solid #334155; padding: 7px 12px; font-size: 13px; margin-top: 0; }
+  .btnrow { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  details { margin-top: 14px; }
+  summary { cursor: pointer; color: #9fb3c8; font-weight: 600; }
+  #csv { min-height: 64px; margin-top: 8px; }
   footer { color: #64748b; font-size: 13px; margin-top: 20px; }
 </style>
 </head>
@@ -42,8 +52,23 @@
   <div class="card">
     <label for="prompt">Example prompt (editable)</label>
     <input id="prompt" value="Research Solana tokens now: give me your top 3 ranked picks with reasons and risk flags.">
-    <label for="pools">Sample pools (editable JSON — change a number and re-run)</label>
-    <textarea id="pools" spellcheck="false"></textarea>
+    <label>Sample tokens (edit the numbers, or add your own)</label>
+    <div class="row head"><span>Symbol</span><span>Liquidity $</span><span>24h volume $</span>
+      <span>24h change %</span><span>Buys 24h</span><span>Sells 24h</span><span>Pool age (hours)</span><span></span></div>
+    <div id="rows"></div>
+    <div class="btnrow">
+      <button type="button" class="ghost" id="add-row">+ Add token</button>
+      <button type="button" class="ghost" id="reset-rows">Reset sample tokens</button>
+    </div>
+    <label for="csv">…or paste CSV (symbol, liquidity, volume, change %, buys, sells, age hours)</label>
+    <textarea id="csv" spellcheck="false" placeholder="MYTOKEN, 75000, 300000, 12.5, 800, 650, 240"></textarea>
+    <div class="btnrow"><button type="button" class="ghost" id="load-csv">Load CSV into the form</button></div>
+    <details>
+      <summary>Advanced: edit the raw JSON instead</summary>
+      <label for="pools">Sample pools (JSON — kept in sync with the form above)</label>
+      <textarea id="pools" spellcheck="false"></textarea>
+      <div class="btnrow"><button type="button" class="ghost" id="load-json">Load JSON into the form</button></div>
+    </details>
     <button id="run">Run research</button>
   </div>
 
@@ -123,10 +148,10 @@ function reason(p) {
   const head = parts.slice(0, 3).join("; ");
   return head ? head[0].toUpperCase() + head.slice(1) + "." : "No strong signal either way.";
 }
-function pickHtml(rank, p) {
+function pickHtml(label, p) {
   const s = score(p), f = flags(p);
   return `<div class="pick">
-    <div><strong>${rank}. ${p.symbol}</strong> — <span class="score">score ${s.total.toFixed(1)}/100</span>
+    <div><strong>${label} ${p.symbol}</strong> — <span class="score">score ${s.total.toFixed(1)}/100</span>
       (liquidity ${s.liquidity.toFixed(0)} · volume ${s.volume.toFixed(0)} ·
        momentum ${s.momentum.toFixed(0)} · activity ${s.activity.toFixed(0)} ·
        maturity ${s.maturity.toFixed(0)})</div>
@@ -137,11 +162,58 @@ function pickHtml(rank, p) {
     <p class="flags">${f.length ? "⚠️ " + f.join(" · ") : "No major risk flags from the checks I run."}</p>
   </div>`;
 }
+const FIELDS = ["symbol","liquidity_usd","volume24_usd","price_change24","buys24","sells24","age_hours"];
+const DEFAULTS = {symbol:"NEWTOKEN", liquidity_usd:50000, volume24_usd:120000,
+                  price_change24:5, buys24:400, sells24:350, age_hours:168, fdv_usd:1000000};
+function rowHtml(p) {
+  const cells = FIELDS.map(f =>
+    `<input data-field="${f}" value="${p[f] ?? DEFAULTS[f]}" aria-label="${f}">`).join("");
+  return `<div class="row token-row" data-fdv="${p.fdv_usd || DEFAULTS.fdv_usd}">${cells}` +
+         `<button type="button" class="remove-row" title="Remove token">✕</button></div>`;
+}
+function renderRows(pools) {
+  document.getElementById("rows").innerHTML = pools.map(rowHtml).join("");
+  document.querySelectorAll(".remove-row").forEach(b =>
+    b.addEventListener("click", () => { b.parentElement.remove(); syncJson(); }));
+  document.querySelectorAll("#rows input").forEach(i =>
+    i.addEventListener("input", syncJson));
+  syncJson();
+}
+function poolsFromForm() {
+  return [...document.querySelectorAll(".token-row")].map(r => {
+    const p = { fdv_usd: Number(r.dataset.fdv) || DEFAULTS.fdv_usd };
+    r.querySelectorAll("input").forEach(i => {
+      p[i.dataset.field] = i.dataset.field === "symbol"
+        ? i.value.trim().toUpperCase() || "TOKEN"
+        : Number(String(i.value).replace(/[$,%\s]/g, "")) || 0;
+    });
+    return p;
+  }).filter(p => p.symbol);
+}
+function syncJson() {
+  document.getElementById("pools").value = JSON.stringify(poolsFromForm(), null, 2);
+}
+function parseCsv(text) {
+  return text.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+    .filter(l => !/^symbol\b/i.test(l))
+    .map(l => {
+      const c = l.split(/[,\t;]/).map(x => x.trim());
+      const num = (v, d) => { if (v === undefined || v === "") return d;
+                              const n = Number(String(v).replace(/[$,%\s]/g, ""));
+                              return Number.isFinite(n) ? n : d; };
+      return { symbol: (c[0] || "TOKEN").toUpperCase(),
+               liquidity_usd: num(c[1], DEFAULTS.liquidity_usd),
+               volume24_usd: num(c[2], DEFAULTS.volume24_usd),
+               price_change24: num(c[3], DEFAULTS.price_change24),
+               buys24: num(c[4], DEFAULTS.buys24), sells24: num(c[5], DEFAULTS.sells24),
+               age_hours: num(c[6], DEFAULTS.age_hours),
+               fdv_usd: num(c[7], DEFAULTS.fdv_usd) };
+    });
+}
 function run() {
   const out = document.getElementById("result");
-  let pools;
-  try { pools = JSON.parse(document.getElementById("pools").value); }
-  catch (e) { out.innerHTML = `<p class="flags">JSON error: ${e.message}</p>`; return; }
+  const pools = poolsFromForm();
+  if (!pools.length) { out.innerHTML = `<p class="flags">Add at least one token row above.</p>`; return; }
   const prompt = document.getElementById("prompt").value.toLowerCase();
   const m = prompt.match(/top\s+(\d{1,2})/);
   const topN = m ? Math.max(1, Math.min(10, parseInt(m[1], 10))) : 3;
@@ -152,19 +224,34 @@ function run() {
     : ranked[1];
   out.innerHTML =
     `<p><span class="badge">SIMULATED</span> Scored ${ranked.length} sample pools.</p>` +
-    picks.map((p, i) => pickHtml(i + 1, p)).join("") +
-    (alt ? `<div class="alt"><strong>Alternate if the top pick feels too risky:</strong>${pickHtml(0, alt)}</div>` : "") +
+    picks.map((p, i) => pickHtml((i + 1) + ".", p)).join("") +
+    (alt ? `<div class="alt"><strong>Alternate if the top pick feels too risky:</strong>${pickHtml("Alternate pick:", alt)}</div>` : "") +
     `<p class="meta">Research only — not financial advice.</p>`;
 }
-document.getElementById("pools").value = JSON.stringify(SAMPLE, null, 2);
+renderRows(SAMPLE);
 document.getElementById("run").addEventListener("click", run);
+document.getElementById("add-row").addEventListener("click", () =>
+  renderRows([...poolsFromForm(), {...DEFAULTS}]));
+document.getElementById("reset-rows").addEventListener("click", () => renderRows(SAMPLE));
+document.getElementById("load-csv").addEventListener("click", () => {
+  const pools = parseCsv(document.getElementById("csv").value);
+  if (pools.length) { renderRows(pools); run(); }
+});
+document.getElementById("load-json").addEventListener("click", () => {
+  const out = document.getElementById("result");
+  try {
+    const pools = JSON.parse(document.getElementById("pools").value);
+    if (!Array.isArray(pools) || !pools.length) throw new Error("expected a non-empty JSON array");
+    renderRows(pools.map(p => ({...DEFAULTS, ...p}))); run();
+  } catch (e) { out.innerHTML = `<p class="flags">JSON error: ${e.message}</p>`; }
+});
 document.getElementById("run-sandbox").addEventListener("click", () => {
   const ranked = [...SAMPLE].sort((a, b) => score(b).total - score(a).total);
   document.getElementById("sandbox-result").innerHTML =
     `<p><span class="badge">MOCK sandbox run — not a Luxor VM</span></p>` +
     `<p class="meta">guest: mock-linux (simulated) · job: sandbox_job.py · ` +
     `cleanup: subprocess exited; nothing left running</p>` +
-    ranked.slice(0, 3).map((p, i) => pickHtml(i + 1, p)).join("");
+    ranked.slice(0, 3).map((p, i) => pickHtml((i + 1) + ".", p)).join("");
 });
 run();
 </script>

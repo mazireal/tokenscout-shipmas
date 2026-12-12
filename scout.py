@@ -424,10 +424,10 @@ def run_research(
 # Reply formatting (ASI:One chat card friendly)
 # --------------------------------------------------------------------------
 
-def _pick_lines(rank: int, pick: dict[str, Any]) -> list[str]:
+def _pick_lines(label: str, pick: dict[str, Any]) -> list[str]:
     b = pick["breakdown"]
     lines = [
-        f"**{rank}. {pick['symbol']} — score {pick['score']:.1f}/100** "
+        f"**{label} {pick['symbol']} — score {pick['score']:.1f}/100** "
         f"(liquidity {b['liquidity']:.0f} · volume {b['volume']:.0f} · "
         f"momentum {b['momentum']:.0f} · activity {b['activity']:.0f} · "
         f"maturity {b['maturity']:.0f})",
@@ -464,14 +464,13 @@ def format_reply(result: dict[str, Any]) -> str:
     if not result["picks"]:
         lines.append("No pools matched your filters. Try lowering the minimum liquidity.")
     for idx, pick in enumerate(result["picks"], start=1):
-        lines.extend(_pick_lines(idx, pick))
+        lines.extend(_pick_lines(f"{idx}.", pick))
         lines.append("")
 
     alt = result.get("alternate")
     if alt:
         lines.append("**Alternate if the top pick feels too risky:**")
-        alt_lines = _pick_lines(0, alt)
-        alt_lines[0] = alt_lines[0].replace("**0. ", "**", 1)
+        alt_lines = _pick_lines("Alternate pick:", alt)
         lines.extend(alt_lines[0:2])
         if alt["risk_flags"]:
             lines.append("   ⚠️ " + " · ".join(alt["risk_flags"]))

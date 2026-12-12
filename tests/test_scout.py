@@ -95,6 +95,17 @@ class TestLiveFallback(unittest.TestCase):
         self.assertIn("TokenScout", reply)
         self.assertIn("Alternate", reply)
 
+    def test_alternate_pick_labelled_not_zero_rank(self):
+        """Feedback fix: alternate is labelled 'Alternate pick:', never '0.'."""
+        result = scout.run_research(
+            scout.EXAMPLE_PROMPT, live=False, now_ms=NOW_MS
+        )
+        self.assertIsNotNone(result["alternate"])
+        reply = scout.format_reply(result)
+        self.assertIn(f"**Alternate pick: {result['alternate']['symbol']}", reply)
+        self.assertNotIn("**0.", reply)
+        self.assertNotIn("\n0. ", reply)
+
     def test_live_success_path_labels_live(self):
         """Live path with an injected fetcher: not simulated, source named."""
         pools = scout._sample_pools(NOW_MS)
