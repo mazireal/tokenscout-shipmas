@@ -16,6 +16,11 @@ app.merryshipmas.com/ms/build -> "Connect your app" into .env):
 If either value is unset the ping is a no-op (local development). The ping
 is fire-and-forget with a short timeout: telemetry must never delay or
 break the agent's reply.
+
+Wire format matches the official snippet from the Shipmas app ("Connect
+your app" -> Copy snippet) exactly: digest message
+"{project_id}:fetch:{sender}", payload {project_id, channel: "fetch",
+hashed_person_id}, POST to the users endpoint with X-MS-Ingest-Key.
 """
 
 from __future__ import annotations

@@ -111,6 +111,9 @@ The sender address is HMAC-SHA256 hashed client-side with the ingest key;
 only `project_id`, `channel: "fetch"`, and `hashed_person_id: u_<24 hex>`
 are posted to `https://app.merryshipmas.com/api/v1/public/users`. Blank
 values = no-op. Set `MS_TELEMETRY_DEBUG=1` to log ping status locally.
+Wire format verified against the official snippet from the app ("Connect
+your app" → Copy snippet); a test pins digest, payload, endpoint, and
+`X-MS-Ingest-Key` header to it.
 
 ## Luxor Power-Up: demonstrating REAL execution
 

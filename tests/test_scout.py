@@ -15,6 +15,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import agent
+import fetch_users_ping
 import scout
 from fetch_users_ping import hashed_person_id
 
@@ -156,6 +157,76 @@ class TestTelemetry(unittest.TestCase):
         self.assertEqual(hid, hashed_person_id("proj-1", "secret-key", "agent1qsender"))
         self.assertNotEqual(hid, hashed_person_id("proj-1", "secret-key", "agent1qother"))
         self.assertNotIn("agent1qsender", hid)
+
+    def test_matches_official_shipmas_snippet(self):
+        """Digest/payload/endpoint/header pinned to the app's official snippet."""
+        import hmac as hmac_mod
+        import json
+        from unittest import mock
+
+        project_id = "tokenscout-solana-token-research-age-98b446"
+        key, raw = "test-ingest-key", "agent1qsender"
+        # Exactly as the official snippet computes it:
+        digest = hmac_mod.digest(
+            key.encode("utf-8"), f"{project_id}:fetch:{raw}".encode("utf-8"), "sha256"
+        ).hex()
+        self.assertEqual(hashed_person_id(project_id, key, raw), f"u_{digest[:24]}")
+
+        captured = {}
+
+        class FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["timeout"] = timeout
+            captured["payload"] = json.loads(req.data.decode("utf-8"))
+            captured["headers"] = {k.lower(): v for k, v in req.headers.items()}
+            captured["unredirected"] = {
+                k.lower(): v for k, v in req.unredirected_hdrs.items()
+            }
+            return FakeResp()
+
+        env = {"MS_PROJECT_ID": project_id, "MS_INGEST_KEY": key}
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("MS_USERS_ENDPOINT", None)
+            with mock.patch.object(
+                fetch_users_ping.urllib.request, "urlopen", fake_urlopen
+            ):
+                fetch_users_ping._post_ping(raw)
+        self.assertEqual(
+            captured["url"], "https://app.merryshipmas.com/api/v1/public/users"
+        )
+        self.assertEqual(captured["timeout"], 3)
+        self.assertEqual(
+            captured["payload"],
+            {
+                "project_id": project_id,
+                "channel": "fetch",
+                "hashed_person_id": f"u_{digest[:24]}",
+            },
+        )
+        self.assertEqual(captured["headers"].get("content-type"), "application/json")
+        self.assertEqual(captured["unredirected"].get("x-ms-ingest-key"), key)
+
+    def test_ping_noop_without_key_or_sender(self):
+        from unittest import mock
+
+        with mock.patch.dict(
+            os.environ, {"MS_PROJECT_ID": "p", "MS_INGEST_KEY": ""}, clear=False
+        ):
+            with mock.patch.object(
+                fetch_users_ping.urllib.request, "urlopen"
+            ) as urlopen:
+                fetch_users_ping._post_ping("agent1qsender")
+                fetch_users_ping._post_ping("")
+        urlopen.assert_not_called()
 
 
 if __name__ == "__main__":
