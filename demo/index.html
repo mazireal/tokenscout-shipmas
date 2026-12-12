@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenScout — Solana Token Research Agent (demo)</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; background: #0b1220; color: #e6edf7;
+         margin: 0; padding: 24px; }
+  main { max-width: 880px; margin: 0 auto; }
+  h1 { margin: 0 0 4px; font-size: 28px; }
+  .sub { color: #9fb3c8; margin: 0 0 16px; }
+  .badge { display: inline-block; background: #7c2d12; color: #fed7aa;
+           border: 1px solid #c2410c; border-radius: 999px;
+           padding: 2px 10px; font-size: 12px; font-weight: 700; }
+  .card { background: #111a2e; border: 1px solid #22314f; border-radius: 12px;
+          padding: 16px; margin: 16px 0; }
+  label { display: block; font-weight: 600; margin: 10px 0 6px; }
+  textarea, input { width: 100%; box-sizing: border-box; background: #0b1220;
+    color: #e6edf7; border: 1px solid #22314f; border-radius: 8px; padding: 10px;
+    font-family: ui-monospace, monospace; font-size: 13px; }
+  textarea { min-height: 190px; }
+  button { background: #0ea5a4; color: #04211f; border: 0; border-radius: 8px;
+           padding: 10px 22px; font-weight: 800; font-size: 15px; cursor: pointer;
+           margin-top: 12px; }
+  .pick { border-top: 1px solid #22314f; padding: 12px 0; }
+  .pick:first-child { border-top: 0; }
+  .score { color: #5eead4; font-weight: 800; }
+  .meta, .flags { color: #9fb3c8; font-size: 14px; margin: 4px 0; }
+  .flags { color: #fca5a5; }
+  .alt { background: #0e2a24; border: 1px solid #134e4a; border-radius: 8px; padding: 12px; }
+  footer { color: #64748b; font-size: 13px; margin-top: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>TokenScout</h1>
+  <p class="sub">Hire an AI agent in ASI:One to research Solana tokens: ranked picks,
+     plain-language reasons, risk flags. <span class="badge">SIMULATED SAMPLE DATA</span></p>
+
+  <div class="card">
+    <label for="prompt">Example prompt (editable)</label>
+    <input id="prompt" value="Research Solana tokens now: give me your top 3 ranked picks with reasons and risk flags.">
+    <label for="pools">Sample pools (editable JSON — change a number and re-run)</label>
+    <textarea id="pools" spellcheck="false"></textarea>
+    <button id="run">Run research</button>
+  </div>
+
+  <div class="card" id="result" aria-live="polite">
+    <p class="meta">Press “Run research” to score the sample pools.</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">Luxor sandbox runner <span class="badge">MOCK — OFFLINE</span></h2>
+    <p class="meta">Power-Up: the agent spins up an isolated Luxor Linux sandbox, runs this
+      same scoring job inside the VM (<code>sandbox_job.py</code>), returns the ranked
+      report, and tears the VM down. This browser demo cannot hold a Luxor API key
+      (server-side only), so the button below runs a clearly labeled local mock of that
+      job on sample data. Real execution: <code>python3 luxor_runner.py "top 3"</code>
+      with <code>LUXOR_API_KEY</code> set on the server.</p>
+    <button id="run-sandbox">Run mock sandbox job</button>
+    <div id="sandbox-result" aria-live="polite"></div>
+  </div>
+
+  <footer>Demo only: bundled sample pools, simulated results, no login, no live market data.
+    The ASI:One agent runs the same scoring on live DexScreener data with a labeled
+    sample fallback. Research only — not financial advice.</footer>
+</main>
+
+<script>
+// Same transparent 100-point model as scout.py (liquidity 25, volume 25,
+// momentum 20, activity 15, maturity 15).
+const HOUR = 3600000, NOW = Date.now();
+const SAMPLE = [
+  {symbol:"SCOUT", liquidity_usd:182000, volume24_usd:640000, price_change24:18.4, buys24:1240, sells24:980,  fdv_usd:4200000, age_hours:504},
+  {symbol:"NEON",  liquidity_usd:96500,  volume24_usd:410000, price_change24:9.2,  buys24:860,  sells24:790,  fdv_usd:2800000, age_hours:216},
+  {symbol:"PULSE", liquidity_usd:54000,  volume24_usd:288000, price_change24:42.0, buys24:1510, sells24:1180, fdv_usd:1650000, age_hours:30},
+  {symbol:"HARBOR",liquidity_usd:320000, volume24_usd:205000, price_change24:2.1,  buys24:430,  sells24:405,  fdv_usd:9700000, age_hours:1536},
+  {symbol:"COMET", liquidity_usd:8400,   volume24_usd:96000,  price_change24:128,  buys24:2300, sells24:1940, fdv_usd:380000,  age_hours:3},
+  {symbol:"DRIFT", liquidity_usd:41000,  volume24_usd:37000,  price_change24:-24.6,buys24:210,  sells24:390,  fdv_usd:890000,  age_hours:120},
+  {symbol:"EMBER", liquidity_usd:67000,  volume24_usd:152000, price_change24:6.8,  buys24:520,  sells24:470,  fdv_usd:2100000, age_hours:312},
+  {symbol:"GHOST", liquidity_usd:3900,   volume24_usd:2600,   price_change24:-8.0, buys24:14,   sells24:31,   fdv_usd:42000,   age_hours:960}
+];
+const log10 = n => Math.log10(Math.max(n, 1));
+const fmtUsd = n => n >= 1e6 ? "$" + (n/1e6).toFixed(2) + "M"
+                  : n >= 1e3 ? "$" + (n/1e3).toFixed(1) + "k" : "$" + Math.round(n);
+const fmtAge = h => h < 1 ? Math.max(1, Math.round(h*60)) + "m"
+                  : h < 24 ? Math.round(h) + "h" : (h/24).toFixed(1) + "d";
+
+function score(p) {
+  const txns = (p.buys24||0) + (p.sells24||0), age = p.age_hours || 0;
+  const liquidity = Math.min(25, 25 * log10(p.liquidity_usd) / log10(100000));
+  const volume    = Math.min(25, 25 * log10(p.volume24_usd)  / log10(1000000));
+  const momentum  = (Math.min(100, Math.max(-50, p.price_change24)) + 50) / 150 * 20;
+  const activity  = Math.min(15, 15 * log10(txns) / log10(5000));
+  const maturity  = age < 1 ? 2 : age < 6 ? 5 : age < 24 ? 8 : age < 168 ? 12 : 15;
+  return { total: liquidity + volume + momentum + activity + maturity,
+           liquidity, volume, momentum, activity, maturity };
+}
+function flags(p) {
+  const f = [];
+  if (p.liquidity_usd < 10000) f.push(`Low liquidity (${fmtUsd(p.liquidity_usd)} reserve) — price is easy to move`);
+  if (p.age_hours < 24) f.push(`Very new pool (${fmtAge(p.age_hours)} old) — high rug / volatility risk`);
+  if (p.price_change24 < -20) f.push(`Down ${Math.abs(p.price_change24).toFixed(1)}% in 24h — sharp fall`);
+  if (p.price_change24 > 80) f.push(`Up ${p.price_change24.toFixed(1)}% in 24h — parabolic move, reversal risk`);
+  if (p.sells24 > p.buys24 * 1.5 && p.sells24 > 20) f.push(`More sellers than buyers (${p.sells24} sells vs ${p.buys24} buys)`);
+  if (p.fdv_usd > 0 && p.fdv_usd < 50000) f.push(`Micro-cap (FDV ${fmtUsd(p.fdv_usd)})`);
+  if (p.volume24_usd < 5000) f.push(`Very low 24h volume (${fmtUsd(p.volume24_usd)}) — hard to exit`);
+  return f;
+}
+function reason(p) {
+  const parts = [];
+  if (p.volume24_usd >= 100000) parts.push(`strong 24h volume (${fmtUsd(p.volume24_usd)})`);
+  else if (p.volume24_usd >= 10000) parts.push(`decent 24h volume (${fmtUsd(p.volume24_usd)})`);
+  if (p.liquidity_usd >= 50000) parts.push(`deep liquidity (${fmtUsd(p.liquidity_usd)} reserve)`);
+  else if (p.liquidity_usd >= 10000) parts.push(`reasonable liquidity (${fmtUsd(p.liquidity_usd)})`);
+  if (p.price_change24 >= 5) parts.push(`up ${p.price_change24.toFixed(1)}% in 24h`);
+  else if (p.price_change24 <= -20) parts.push(`down ${Math.abs(p.price_change24).toFixed(1)}% in 24h — falling, not rising`);
+  if ((p.buys24 + p.sells24) >= 1000) parts.push(`${(p.buys24 + p.sells24).toLocaleString()} transactions in 24h`);
+  if (p.age_hours < 6) parts.push(`brand-new pool (${fmtAge(p.age_hours)} old)`);
+  else if (p.age_hours >= 168) parts.push(`established pool (${fmtAge(p.age_hours)} old)`);
+  const head = parts.slice(0, 3).join("; ");
+  return head ? head[0].toUpperCase() + head.slice(1) + "." : "No strong signal either way.";
+}
+function pickHtml(rank, p) {
+  const s = score(p), f = flags(p);
+  return `<div class="pick">
+    <div><strong>${rank}. ${p.symbol}</strong> — <span class="score">score ${s.total.toFixed(1)}/100</span>
+      (liquidity ${s.liquidity.toFixed(0)} · volume ${s.volume.toFixed(0)} ·
+       momentum ${s.momentum.toFixed(0)} · activity ${s.activity.toFixed(0)} ·
+       maturity ${s.maturity.toFixed(0)})</div>
+    <p class="meta">${reason(p)}</p>
+    <p class="meta">Liquidity ${fmtUsd(p.liquidity_usd)} · 24h volume ${fmtUsd(p.volume24_usd)} ·
+      24h change ${p.price_change24 >= 0 ? "+" : ""}${p.price_change24.toFixed(1)}% ·
+      pool age ${fmtAge(p.age_hours)}</p>
+    <p class="flags">${f.length ? "⚠️ " + f.join(" · ") : "No major risk flags from the checks I run."}</p>
+  </div>`;
+}
+function run() {
+  const out = document.getElementById("result");
+  let pools;
+  try { pools = JSON.parse(document.getElementById("pools").value); }
+  catch (e) { out.innerHTML = `<p class="flags">JSON error: ${e.message}</p>`; return; }
+  const prompt = document.getElementById("prompt").value.toLowerCase();
+  const m = prompt.match(/top\s+(\d{1,2})/);
+  const topN = m ? Math.max(1, Math.min(10, parseInt(m[1], 10))) : 3;
+  const ranked = [...pools].sort((a, b) => score(b).total - score(a).total);
+  const picks = ranked.slice(0, topN), rest = ranked.slice(topN);
+  const alt = rest.length
+    ? [...rest].sort((a, b) => flags(a).length - flags(b).length || score(b).total - score(a).total)[0]
+    : ranked[1];
+  out.innerHTML =
+    `<p><span class="badge">SIMULATED</span> Scored ${ranked.length} sample pools.</p>` +
+    picks.map((p, i) => pickHtml(i + 1, p)).join("") +
+    (alt ? `<div class="alt"><strong>Alternate if the top pick feels too risky:</strong>${pickHtml(0, alt)}</div>` : "") +
+    `<p class="meta">Research only — not financial advice.</p>`;
+}
+document.getElementById("pools").value = JSON.stringify(SAMPLE, null, 2);
+document.getElementById("run").addEventListener("click", run);
+document.getElementById("run-sandbox").addEventListener("click", () => {
+  const ranked = [...SAMPLE].sort((a, b) => score(b).total - score(a).total);
+  document.getElementById("sandbox-result").innerHTML =
+    `<p><span class="badge">MOCK sandbox run — not a Luxor VM</span></p>` +
+    `<p class="meta">guest: mock-linux (simulated) · job: sandbox_job.py · ` +
+    `cleanup: subprocess exited; nothing left running</p>` +
+    ranked.slice(0, 3).map((p, i) => pickHtml(i + 1, p)).join("");
+});
+run();
+</script>
+</body>
+</html>

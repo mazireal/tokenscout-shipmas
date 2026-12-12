@@ -1,0 +1,1 @@
+{"dependencies":{"@luxorai/sandbox":"latest"},"description":"TokenScout Merry Shipmas project. The only Node dependency is the Luxor sandbox SDK, used server-side by luxor_sandbox.mjs.","name":"tokenscout","private":true,"type":"module"}

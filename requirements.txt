@@ -1,0 +1,6 @@
+# Only needed to run the live uAgents adapter (agent.py without --local-test)
+# and register_stub.py address derivation. The tool, demo, and tests are
+# pure Python stdlib.
+uagents>=0.22.0
+uagents-core>=0.3.0
+python-dotenv>=1.0.0
