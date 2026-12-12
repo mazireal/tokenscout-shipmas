@@ -80,6 +80,54 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+_PROXY_ENV_VARS = (
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+)
+
+
+def trust_env_proxies() -> bool:
+    """Make aiohttp sessions honor proxy env vars.
+
+    uagents creates aiohttp.ClientSession() without trust_env=True, so on
+    hosts whose egress requires a proxy (http_proxy/https_proxy set) its
+    mailbox and manifest calls bypass the proxy and fail TLS. When proxy
+    env is present, wrap ClientSession so trust_env defaults to True.
+    No-op otherwise, so normal deployments behave identically.
+    Returns True if the patch is in place.
+    """
+    if not any(os.getenv(name) for name in _PROXY_ENV_VARS):
+        return False
+    # httpx (used by uagents_core) cannot parse bracketed IPv6 entries in
+    # NO_PROXY and raises InvalidURL; drop those entries for this process.
+    for name in ("NO_PROXY", "no_proxy"):
+        raw = os.getenv(name)
+        if raw and "[" in raw:
+            kept = [p for p in raw.split(",") if "[" not in p]
+            os.environ[name] = ",".join(kept)
+    try:
+        import aiohttp
+    except ImportError:
+        return False
+    if getattr(aiohttp.ClientSession, "_tokenscout_trust_env", False):
+        return True
+    original = aiohttp.ClientSession
+
+    class _TrustEnvSession(original):  # type: ignore[valid-type,misc]
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("trust_env", True)
+            super().__init__(*args, **kwargs)
+
+    _TrustEnvSession._tokenscout_trust_env = True  # type: ignore[attr-defined]
+    aiohttp.ClientSession = _TrustEnvSession  # type: ignore[misc]
+    LOGGER.info("proxy env detected: aiohttp sessions will trust env proxies")
+    return True
+
+
 def is_placeholder_seed(seed: str) -> bool:
     cleaned = (seed or "").strip()
     return cleaned in _PLACEHOLDER_SEEDS or cleaned.startswith("replace-with-")
@@ -159,6 +207,7 @@ async def handle_user_query(
 
 def create_uagent():
     """Construct the uAgents Agent + Chat Protocol (mailbox, manifest on)."""
+    trust_env_proxies()
     from uagents import Agent, Context, Protocol
     from uagents_core.contrib.protocols.chat import (
         ChatAcknowledgement,
