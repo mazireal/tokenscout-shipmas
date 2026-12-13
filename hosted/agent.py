@@ -48,6 +48,9 @@ EXAMPLE_PROMPT = (
 )
 
 DEXSCREENER_SEARCH_URL = "https://api.dexscreener.com/latest/dex/search?q={query}"
+DEXSCREENER_BOOSTS_URL = "https://api.dexscreener.com/token-boosts/top/v1"
+DEXSCREENER_PROFILES_URL = "https://api.dexscreener.com/token-profiles/latest/v1"
+DEXSCREENER_TOKENS_URL = "https://api.dexscreener.com/latest/dex/tokens/{addresses}"
 LIVE_TIMEOUT_SECONDS = 6.0
 DEFAULT_TOP_N = 3
 MAX_TOP_N = 10
@@ -314,21 +317,87 @@ def _normalize_dexscreener_pair(pair: dict[str, Any]) -> Optional[dict[str, Any]
     }
 
 
-def fetch_live_pools(query: str = "solana", timeout: float = LIVE_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
-    """Fetch live Solana pools from DexScreener. Raises on any failure."""
-    url = DEXSCREENER_SEARCH_URL.format(query=urllib.request.quote(query))
+def _dex_get_json(url: str, timeout: float) -> Any:
     req = urllib.request.Request(url, headers={"User-Agent": "TokenScout/1.0 (Merry Shipmas)"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    pairs = payload.get("pairs") or []
-    pools = [p for p in (_normalize_dexscreener_pair(x) for x in pairs) if p]
-    # One entry per token: keep the deepest pool for each symbol.
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _solana_token_addresses(payload: Any) -> list[str]:
+    """Token addresses from a boosts/profiles payload, Solana only."""
+    addresses = []
+    if isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, dict) and item.get("chainId") == "solana":
+                address = str(item.get("tokenAddress") or "").strip()
+                if address and address not in addresses:
+                    addresses.append(address)
+    return addresses
+
+
+def fetch_live_pools(query: str = "solana", timeout: float = LIVE_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
+    """
+    Fetch a diverse set of live Solana pools from DexScreener.
+
+    A plain "solana" search returns almost only SOL-variant pools, so three
+    sources are fetched in parallel: that search (keeps the SOL major),
+    top token boosts, and latest token profiles. Boost/profile token
+    addresses are resolved in one batch lookup. Any single source may fail
+    without sinking the rest; raises only when nothing usable came back,
+    and the caller then falls back to labeled sample data. Worst case is
+    two sequential timeouts (parallel stage + batch), inside the 15s guard.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _safe(url: str) -> Any:
+        try:
+            return _dex_get_json(url, timeout)
+        except Exception:
+            return None
+
+    urls = [
+        DEXSCREENER_SEARCH_URL.format(query=urllib.request.quote(query)),
+        DEXSCREENER_BOOSTS_URL,
+        DEXSCREENER_PROFILES_URL,
+    ]
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        search_payload, boosts_payload, profiles_payload = executor.map(_safe, urls)
+
+    raw_pairs: list[dict[str, Any]] = []
+    if isinstance(search_payload, dict):
+        raw_pairs.extend(search_payload.get("pairs") or [])
+
+    addresses: list[str] = []
+    for payload in (boosts_payload, profiles_payload):
+        for address in _solana_token_addresses(payload):
+            if address not in addresses:
+                addresses.append(address)
+    if addresses:
+        # DexScreener batch lookup accepts up to 30 addresses.
+        batch = _safe(DEXSCREENER_TOKENS_URL.format(addresses=",".join(addresses[:30])))
+        if isinstance(batch, dict):
+            raw_pairs.extend(batch.get("pairs") or [])
+
+    pools = [
+        p for p in (_normalize_dexscreener_pair(x) for x in raw_pairs)
+        if p and p["liquidity_usd"] > 0
+    ]
+    # One entry per token: keep the deepest pool for each mint.
     best: dict[str, dict[str, Any]] = {}
     for pool in pools:
         key = pool["address"] or pool["symbol"]
         if key not in best or pool["liquidity_usd"] > best[key]["liquidity_usd"]:
             best[key] = pool
-    result = sorted(best.values(), key=lambda p: p["liquidity_usd"], reverse=True)
+    # Collapse same-token variants (e.g. many SOL mints) to the deepest
+    # pool so the candidate set itself is diverse, not just the picks.
+    result: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for pool in sorted(best.values(), key=lambda p: p["liquidity_usd"], reverse=True):
+        keys = _token_keys(pool)
+        if keys & seen_keys:
+            continue
+        seen_keys |= keys
+        result.append(pool)
     if not result:
         raise ValueError("DexScreener returned no usable Solana pools")
     return result[:40]

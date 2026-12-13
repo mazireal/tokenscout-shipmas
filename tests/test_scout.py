@@ -302,5 +302,90 @@ class TestTelemetry(unittest.TestCase):
         urlopen.assert_not_called()
 
 
+
+class TestLiveFetchDiversity(unittest.TestCase):
+    """Mocked DexScreener: diverse sources, per-source fallback, total failure."""
+
+    @staticmethod
+    def _pair(symbol, address, liquidity, volume=50_000):
+        return {
+            "chainId": "solana",
+            "dexId": "raydium",
+            "url": f"https://dexscreener.com/solana/{address}",
+            "baseToken": {"symbol": symbol, "name": symbol, "address": address},
+            "liquidity": {"usd": liquidity},
+            "volume": {"h24": volume},
+            "priceChange": {"h24": 2.0},
+            "txns": {"h24": {"buys": 100, "sells": 90}},
+            "fdv": liquidity * 4,
+            "pairCreatedAt": NOW_MS - 30 * 24 * 3600 * 1000,
+        }
+
+    def _fake_urlopen(self, fail=()):
+        import io
+        import json as json_module
+
+        payloads = {
+            "search": {"pairs": [
+                self._pair("SOL", "solmint1", 1_500_000_000),
+                self._pair("Solana", "solmint2", 900_000_000),
+                self._pair("SOL", "solmint3", 800_000_000),
+            ]},
+            "token-boosts": [
+                {"chainId": "solana", "tokenAddress": "addrAAA"},
+                {"chainId": "bsc", "tokenAddress": "0xignored"},
+            ],
+            "token-profiles": [{"chainId": "solana", "tokenAddress": "addrBBB"}],
+            "dex/tokens/": {"pairs": [
+                self._pair("AAA", "addrAAA", 120_000),
+                self._pair("BBB", "addrBBB", 90_000),
+                self._pair("CCC", "addrCCC", 60_000),
+            ]},
+        }
+
+        def fake(req, timeout=None):
+            url = req.full_url
+            for marker, payload in payloads.items():
+                if marker in url:
+                    if marker in fail:
+                        raise TimeoutError(f"{marker} down")
+                    body = json_module.dumps(payload).encode("utf-8")
+                    return io.BytesIO(body)
+            raise AssertionError(f"unexpected URL {url}")
+
+        return fake
+
+    def test_diverse_sources_give_distinct_picks(self):
+        from unittest import mock
+
+        with mock.patch.object(scout.urllib.request, "urlopen", self._fake_urlopen()):
+            pools = scout.fetch_live_pools()
+        symbols = [p["symbol"] for p in pools]
+        self.assertEqual(symbols.count("SOL") + symbols.count("Solana"), 1)
+        ranked = scout.rank_pools(pools, top_n=3, now_ms=NOW_MS)
+        pick_symbols = [p["symbol"] for p in ranked["picks"]]
+        self.assertEqual(len(pick_symbols), 3)
+        self.assertEqual(len(set(pick_symbols)), 3)
+        self.assertNotIn(ranked["alternate"]["symbol"], pick_symbols)
+
+    def test_boosts_and_profiles_failure_falls_back_to_search(self):
+        from unittest import mock
+
+        fake = self._fake_urlopen(fail=("token-boosts", "token-profiles"))
+        with mock.patch.object(scout.urllib.request, "urlopen", fake):
+            pools = scout.fetch_live_pools()
+        self.assertEqual(len(pools), 1)  # SOL variants collapsed, still live
+
+    def test_total_failure_raises_for_simulated_fallback(self):
+        from unittest import mock
+
+        fake = self._fake_urlopen(
+            fail=("search", "token-boosts", "token-profiles", "dex/tokens/")
+        )
+        with mock.patch.object(scout.urllib.request, "urlopen", fake):
+            with self.assertRaises(ValueError):
+                scout.fetch_live_pools()
+
+
 if __name__ == "__main__":
     unittest.main()
