@@ -108,8 +108,27 @@ const SAMPLE = [
   {symbol:"GHOST", liquidity_usd:3900,   volume24_usd:2600,   price_change24:-8.0, buys24:14,   sells24:31,   fdv_usd:42000,   age_hours:960}
 ];
 const log10 = n => Math.log10(Math.max(n, 1));
-const fmtUsd = n => n >= 1e6 ? "$" + (n/1e6).toFixed(2) + "M"
-                  : n >= 1e3 ? "$" + (n/1e3).toFixed(1) + "k" : "$" + Math.round(n);
+const fmtUsd = n => {
+  const sign = n < 0 ? "-" : ""; n = Math.abs(n);
+  for (const [limit, suffix] of [[1e12,"T"],[1e9,"B"],[1e6,"M"]])
+    if (n >= limit) { const v = n/limit;
+      return sign + "$" + (v >= 100 ? v.toFixed(1) : v.toFixed(2)) + suffix; }
+  return n >= 1e3 ? sign + "$" + (n/1e3).toFixed(1) + "k"
+                  : sign + "$" + Math.round(n);
+};
+const TOKEN_ALIASES = {solana:"sol", "wrapped solana":"sol", wsol:"sol"};
+const tokenKeys = p => new Set([p.symbol, p.name].filter(Boolean).map(v => {
+  let k = String(v).toLowerCase().replace(/[^a-z0-9 ]+/g, " ").split(/\s+/).filter(Boolean).join(" ");
+  if (k.startsWith("wrapped ")) k = k.slice(8);
+  return TOKEN_ALIASES[k] || k;
+}));
+const dedupeRanked = ranked => {  // highest-scored pool per token
+  const seen = new Set(), unique = [];
+  for (const p of ranked) { const keys = tokenKeys(p);
+    if ([...keys].some(k => seen.has(k))) continue;
+    keys.forEach(k => seen.add(k)); unique.push(p); }
+  return unique;
+};
 const fmtAge = h => h < 1 ? Math.max(1, Math.round(h*60)) + "m"
                   : h < 24 ? Math.round(h) + "h" : (h/24).toFixed(1) + "d";
 
@@ -217,11 +236,11 @@ function run() {
   const prompt = document.getElementById("prompt").value.toLowerCase();
   const m = prompt.match(/top\s+(\d{1,2})/);
   const topN = m ? Math.max(1, Math.min(10, parseInt(m[1], 10))) : 3;
-  const ranked = [...pools].sort((a, b) => score(b).total - score(a).total);
+  const ranked = dedupeRanked([...pools].sort((a, b) => score(b).total - score(a).total));
   const picks = ranked.slice(0, topN), rest = ranked.slice(topN);
   const alt = rest.length
     ? [...rest].sort((a, b) => flags(a).length - flags(b).length || score(b).total - score(a).total)[0]
-    : ranked[1];
+    : null;
   out.innerHTML =
     `<p><span class="badge">SIMULATED</span> Scored ${ranked.length} sample pools.</p>` +
     picks.map((p, i) => pickHtml((i + 1) + ".", p)).join("") +
@@ -246,7 +265,7 @@ document.getElementById("load-json").addEventListener("click", () => {
   } catch (e) { out.innerHTML = `<p class="flags">JSON error: ${e.message}</p>`; }
 });
 document.getElementById("run-sandbox").addEventListener("click", () => {
-  const ranked = [...SAMPLE].sort((a, b) => score(b).total - score(a).total);
+  const ranked = dedupeRanked([...SAMPLE].sort((a, b) => score(b).total - score(a).total));
   document.getElementById("sandbox-result").innerHTML =
     `<p><span class="badge">MOCK sandbox run — not a Luxor VM</span></p>` +
     `<p class="meta">guest: mock-linux (simulated) · job: sandbox_job.py · ` +

@@ -141,11 +141,46 @@ def _round1(n: float) -> float:
 
 
 def fmt_usd(n: float) -> str:
-    if n >= 1_000_000:
-        return f"${n / 1_000_000:.2f}M"
+    sign = "-" if n < 0 else ""
+    n = abs(n)
+    for limit, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M")):
+        if n >= limit:
+            value = n / limit
+            text = f"{value:.1f}" if value >= 100 else f"{value:.2f}"
+            return f"{sign}${text}{suffix}"
     if n >= 1_000:
-        return f"${n / 1_000:.1f}k"
-    return f"${round(n)}"
+        return f"{sign}${n / 1_000:.1f}k"
+    return f"{sign}${round(n)}"
+
+
+_TOKEN_ALIASES = {"solana": "sol", "wrapped solana": "sol", "wsol": "sol"}
+
+
+def _token_keys(entry: dict[str, Any]) -> set[str]:
+    """Normalized symbol/name keys; SOL variants collapse to one token."""
+    keys = set()
+    for value in (entry.get("symbol"), entry.get("name")):
+        key = re.sub(r"[^a-z0-9 ]+", " ", str(value or "").lower())
+        key = " ".join(key.split())
+        if key.startswith("wrapped "):
+            key = key[len("wrapped "):]
+        key = _TOKEN_ALIASES.get(key, key)
+        if key:
+            keys.add(key)
+    return keys
+
+
+def _dedupe_scored(scored: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the highest-scored pool per token (input must be score-sorted)."""
+    seen: set[str] = set()
+    unique = []
+    for entry in scored:
+        keys = _token_keys(entry)
+        if keys & seen:
+            continue
+        seen |= keys
+        unique.append(entry)
+    return unique
 
 
 def fmt_age(hours: float) -> str:
@@ -361,15 +396,17 @@ def rank_pools(
     else:
         scored.sort(key=lambda e: e["score"], reverse=True)
 
-    picks = scored[:top_n]
-    rest = scored[top_n:]
+    # One pick per token: duplicate symbols/names (e.g. SOL variants from
+    # different mints) collapse to their highest-scored pool, so the picks
+    # and the alternate are always distinct tokens.
+    unique = _dedupe_scored(scored)
+    picks = unique[:top_n]
+    rest = unique[top_n:]
     alternate = None
     if rest:
-        # Alternate = the calmest remaining pool (fewest flags, then score),
+        # Alternate = the calmest remaining token (fewest flags, then score),
         # so it is a genuine fallback when the top pick looks too risky.
         alternate = sorted(rest, key=lambda e: (len(e["risk_flags"]), -e["score"]))[0]
-    elif len(scored) > 1:
-        alternate = scored[1]
     return {"picks": picks, "alternate": alternate, "considered": len(scored)}
 
 

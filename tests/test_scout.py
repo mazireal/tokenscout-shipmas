@@ -80,6 +80,68 @@ class TestScoring(unittest.TestCase):
         self.assertEqual(scout.parse_request("hello")["top_n"], 3)
 
 
+class TestDedupeAndFormatting(unittest.TestCase):
+    """Live ASI:One 2026-12-13: top 3 were all SOL variants and liquidity
+    printed as $159717M. Picks must be distinct tokens; USD uses B/T."""
+
+    def _pool(self, symbol, name, liquidity, volume):
+        return {
+            "symbol": symbol, "name": name, "dex": "raydium", "address": symbol + name,
+            "liquidity_usd": liquidity, "volume24_usd": volume,
+            "price_change24": 1.0, "buys24": 900, "sells24": 800,
+            "fdv_usd": 0, "pair_created_ms": NOW_MS - 24 * 30 * 3_600_000,
+            "url": "",
+        }
+
+    def test_sol_variants_collapse_to_distinct_picks(self):
+        pools = [
+            self._pool("Solana", "Solana", 1_558_700_000, 357_300),
+            self._pool("SOL", "Wrapped Solana", 159_717_000_000, 103_900),
+            self._pool("sol", "SOL", 900_000_000, 90_000),
+            self._pool("BONK", "Bonk", 500_000, 50_000),
+            self._pool("JUP", "Jupiter", 400_000, 40_000),
+            self._pool("WIF", "dogwifhat", 300_000, 30_000),
+        ]
+        ranked = scout.rank_pools(pools, top_n=3, now_ms=NOW_MS)
+        symbols = [p["symbol"] for p in ranked["picks"]]
+        self.assertEqual(len(symbols), 3)
+        sol_like = [s for s in symbols if s.lower() in ("sol", "solana")]
+        self.assertEqual(len(sol_like), 1, symbols)
+        self.assertIsNotNone(ranked["alternate"])
+        self.assertNotIn(ranked["alternate"]["symbol"], symbols)
+
+    def test_alternate_never_duplicates_a_pick(self):
+        pools = [self._pool("AAA", "Aaa", 100_000, 100_000),
+                 self._pool("BBB", "Bbb", 90_000, 90_000)]
+        ranked = scout.rank_pools(pools, top_n=3, now_ms=NOW_MS)
+        self.assertEqual(len(ranked["picks"]), 2)
+        self.assertIsNone(ranked["alternate"])
+
+    def test_fmt_usd_scales_to_billions_and_trillions(self):
+        cases = {
+            0: "$0", 999: "$999", 1_500: "$1.5k", 357_300: "$357.3k",
+            4_200_000: "$4.20M", 1_558_700_000: "$1.56B",
+            159_717_000_000: "$159.7B", 2_500_000_000_000: "$2.50T",
+        }
+        for value, expected in cases.items():
+            self.assertEqual(scout.fmt_usd(value), expected, value)
+
+    def test_hosted_agent_matches_scout_logic(self):
+        """hosted/agent.py is pasted into Agentverse; keep it in lockstep."""
+        import importlib.util
+        path = os.path.join(os.path.dirname(__file__), "..", "hosted", "agent.py")
+        spec = importlib.util.spec_from_file_location("hosted_agent", path)
+        hosted = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hosted)
+        self.assertEqual(hosted.fmt_usd(159_717_000_000), "$159.7B")
+        pools = [self._pool("Solana", "Solana", 1_000_000_000, 300_000),
+                 self._pool("SOL", "Wrapped Solana", 900_000_000, 200_000),
+                 self._pool("BONK", "Bonk", 500_000, 50_000)]
+        ranked = hosted.rank_pools(pools, top_n=3, now_ms=NOW_MS)
+        self.assertEqual([p["symbol"] for p in ranked["picks"]],
+                         ["Solana", "BONK"])
+
+
 class TestLiveFallback(unittest.TestCase):
     def test_failure_case_falls_back_to_labeled_sample(self):
         """Failure case: live fetch raises -> simulated sample, still a result."""
