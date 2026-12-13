@@ -142,6 +142,86 @@ class TestDedupeAndFormatting(unittest.TestCase):
                          ["Solana", "BONK"])
 
 
+class TestCalmRanking(unittest.TestCase):
+    """Live smoke 2026-12-13: boosted parabolic memecoins (CRAP/MORPH/Poppy,
+    $13-40k liquidity) outranked majors. Default picks must favor
+    established, liquid tokens; risky momentum plays rank lower."""
+
+    def _pool(self, symbol, liquidity, volume, change, age_hours, txns=2000):
+        return {
+            "symbol": symbol, "name": symbol.title(), "dex": "raydium",
+            "address": symbol + "mint", "liquidity_usd": liquidity,
+            "volume24_usd": volume, "price_change24": change,
+            "buys24": txns // 2, "sells24": txns // 2, "fdv_usd": liquidity * 5,
+            "pair_created_ms": NOW_MS - int(age_hours * 3_600_000), "url": "",
+        }
+
+    def _mixed(self):
+        return [
+            # Boosted parabolic new memecoins (the live-smoke failure).
+            self._pool("CRAP", 15_300, 900_000, 240.0, 5, txns=9000),
+            self._pool("MORPH", 13_800, 700_000, 180.0, 9, txns=7000),
+            self._pool("POPPY", 39_500, 600_000, 150.0, 20, txns=6000),
+            # Established liquid tokens.
+            self._pool("SOL", 1_560_000_000, 357_300, 0.0, 24 * 20, txns=1700),
+            self._pool("BONK", 800_000, 500_000, 4.0, 24 * 90, txns=3000),
+            self._pool("JUP", 600_000, 300_000, 2.0, 24 * 60, txns=2000),
+            self._pool("WIF", 400_000, 200_000, -3.0, 24 * 45, txns=1500),
+        ]
+
+    def test_default_picks_are_established_and_liquid(self):
+        ranked = scout.rank_pools(self._mixed(), top_n=3, now_ms=NOW_MS)
+        symbols = [p["symbol"] for p in ranked["picks"]]
+        self.assertIn("SOL", symbols)  # major in top 3, memecoins out
+        for pick in ranked["picks"]:
+            self.assertGreaterEqual(pick["liquidity_usd"], 50_000, pick)
+            self.assertGreaterEqual(pick["age_hours"], 24, pick)
+        self.assertNotIn("CRAP", symbols)
+        self.assertIsNone(ranked["eligibility_note"])
+        # Alternate is the calmest distinct remaining, not a memecoin.
+        self.assertEqual(ranked["alternate"]["symbol"], "WIF")
+
+    def test_parabolic_new_pool_scores_below_major(self):
+        pools = {p["symbol"]: p for p in self._mixed()}
+        crap = scout.score_pool(pools["CRAP"], NOW_MS)
+        sol = scout.score_pool(pools["SOL"], NOW_MS)
+        self.assertLess(crap["total"], sol["total"])
+        # Sub-$50k liquidity cannot max the liquidity component.
+        self.assertLess(crap["breakdown"]["liquidity"], 23)
+        # Parabolic move is penalized, not rewarded.
+        self.assertLess(crap["breakdown"]["momentum"], 5)
+
+    def test_safer_picks_tighten_floor(self):
+        ranked = scout.rank_pools(
+            self._mixed(), top_n=3, safer=True, now_ms=NOW_MS
+        )
+        for pick in ranked["picks"]:
+            self.assertGreaterEqual(pick["liquidity_usd"], 100_000, pick)
+            self.assertGreaterEqual(pick["age_hours"], 168, pick)
+
+    def test_relaxation_never_returns_fewer_and_is_labelled(self):
+        thin = [
+            self._pool("AAA", 30_000, 100_000, 10.0, 10),
+            self._pool("BBB", 20_000, 80_000, 5.0, 8),
+            self._pool("CCC", 12_000, 60_000, 3.0, 4),
+            self._pool("DDD", 8_000, 40_000, 1.0, 2),
+        ]
+        ranked = scout.rank_pools(thin, top_n=3, now_ms=NOW_MS)
+        self.assertEqual(len(ranked["picks"]), 3)
+        self.assertIsNotNone(ranked["eligibility_note"])
+        result = scout.run_research(
+            "top 3", live=True, fetcher=lambda: thin, now_ms=NOW_MS
+        )
+        self.assertIn("eligibility floor was relaxed", scout.format_reply(result))
+
+    def test_sample_picks_unchanged(self):
+        result = scout.run_research("top 3", live=False, now_ms=NOW_MS)
+        self.assertEqual(
+            [p["symbol"] for p in result["picks"]], ["SCOUT", "PULSE", "NEON"]
+        )
+        self.assertEqual(result["alternate"]["symbol"], "HARBOR")
+
+
 class TestLiveFallback(unittest.TestCase):
     def test_failure_case_falls_back_to_labeled_sample(self):
         """Failure case: live fetch raises -> simulated sample, still a result."""

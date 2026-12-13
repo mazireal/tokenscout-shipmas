@@ -94,14 +94,15 @@
 </main>
 
 <script>
-// Same transparent 100-point model as scout.py (liquidity 25, volume 25,
-// momentum 20, activity 15, maturity 15).
+// Same calm-first 100-point model as scout.py (liquidity 30, volume 20,
+// momentum 10 with parabolic penalty, activity 15, maturity 25) and the
+// same default eligibility floor (liquidity >= $50k, age >= 24h).
 const HOUR = 3600000, NOW = Date.now();
 const SAMPLE = [
   {symbol:"SCOUT", liquidity_usd:182000, volume24_usd:640000, price_change24:18.4, buys24:1240, sells24:980,  fdv_usd:4200000, age_hours:504},
   {symbol:"NEON",  liquidity_usd:96500,  volume24_usd:410000, price_change24:9.2,  buys24:860,  sells24:790,  fdv_usd:2800000, age_hours:216},
-  {symbol:"PULSE", liquidity_usd:54000,  volume24_usd:288000, price_change24:42.0, buys24:1510, sells24:1180, fdv_usd:1650000, age_hours:30},
-  {symbol:"HARBOR",liquidity_usd:320000, volume24_usd:205000, price_change24:2.1,  buys24:430,  sells24:405,  fdv_usd:9700000, age_hours:1536},
+  {symbol:"PULSE", liquidity_usd:68000,  volume24_usd:420000, price_change24:42.0, buys24:1510, sells24:1180, fdv_usd:1650000, age_hours:96},
+  {symbol:"HARBOR",liquidity_usd:320000, volume24_usd:90000,  price_change24:2.1,  buys24:150,  sells24:140,  fdv_usd:9700000, age_hours:1536},
   {symbol:"COMET", liquidity_usd:8400,   volume24_usd:96000,  price_change24:128,  buys24:2300, sells24:1940, fdv_usd:380000,  age_hours:3},
   {symbol:"DRIFT", liquidity_usd:41000,  volume24_usd:37000,  price_change24:-24.6,buys24:210,  sells24:390,  fdv_usd:890000,  age_hours:120},
   {symbol:"EMBER", liquidity_usd:67000,  volume24_usd:152000, price_change24:6.8,  buys24:520,  sells24:470,  fdv_usd:2100000, age_hours:312},
@@ -134,11 +135,14 @@ const fmtAge = h => h < 1 ? Math.max(1, Math.round(h*60)) + "m"
 
 function score(p) {
   const txns = (p.buys24||0) + (p.sells24||0), age = p.age_hours || 0;
-  const liquidity = Math.min(25, 25 * log10(p.liquidity_usd) / log10(100000));
-  const volume    = Math.min(25, 25 * log10(p.volume24_usd)  / log10(1000000));
-  const momentum  = (Math.min(100, Math.max(-50, p.price_change24)) + 50) / 150 * 20;
+  const liquidity = Math.min(30, 30 * log10(p.liquidity_usd) / log10(1000000));
+  const volume    = Math.min(20, 20 * log10(p.volume24_usd)  / log10(1000000));
+  let momentum    = (Math.min(50, Math.max(-50, p.price_change24)) + 50) / 100 * 10;
+  if (p.price_change24 > 50)
+    momentum = Math.max(0, momentum - Math.min(6, (p.price_change24 - 50) / 25));
   const activity  = Math.min(15, 15 * log10(txns) / log10(5000));
-  const maturity  = age < 1 ? 2 : age < 6 ? 5 : age < 24 ? 8 : age < 168 ? 12 : 15;
+  const maturity  = age < 1 ? 2 : age < 6 ? 5 : age < 24 ? 9 : age < 72 ? 14
+                  : age < 168 ? 19 : age < 720 ? 22 : 25;
   return { total: liquidity + volume + momentum + activity + maturity,
            liquidity, volume, momentum, activity, maturity };
 }
@@ -237,12 +241,23 @@ function run() {
   const m = prompt.match(/top\s+(\d{1,2})/);
   const topN = m ? Math.max(1, Math.min(10, parseInt(m[1], 10))) : 3;
   const ranked = dedupeRanked([...pools].sort((a, b) => score(b).total - score(a).total));
-  const picks = ranked.slice(0, topN), rest = ranked.slice(topN);
+  let picks = [], note = "";
+  for (const [floorLiq, floorAge] of [[50000,24],[25000,6],[10000,1],[0,0]]) {
+    const eligible = ranked.filter(p => p.liquidity_usd >= floorLiq && (p.age_hours||0) >= floorAge);
+    if (eligible.length >= topN || floorLiq === 0) {
+      picks = eligible.slice(0, topN);
+      if (floorLiq < 50000 && picks.length)
+        note = `<p class="flags">⚠️ Few established liquid pools, so the eligibility floor was relaxed to liquidity >= ${fmtUsd(floorLiq)} and pool age >= ${fmtAge(floorAge)}.</p>`;
+      break;
+    }
+  }
+  if (picks.length < topN) picks = ranked.slice(0, topN);
+  const rest = ranked.filter(p => !picks.includes(p));
   const alt = rest.length
     ? [...rest].sort((a, b) => flags(a).length - flags(b).length || score(b).total - score(a).total)[0]
     : null;
   out.innerHTML =
-    `<p><span class="badge">SIMULATED</span> Scored ${ranked.length} sample pools.</p>` +
+    `<p><span class="badge">SIMULATED</span> Scored ${ranked.length} sample pools.</p>` + note +
     picks.map((p, i) => pickHtml((i + 1) + ".", p)).join("") +
     (alt ? `<div class="alt"><strong>Alternate if the top pick feels too risky:</strong>${pickHtml("Alternate pick:", alt)}</div>` : "") +
     `<p class="meta">Research only — not financial advice.</p>`;

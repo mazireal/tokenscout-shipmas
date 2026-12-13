@@ -83,16 +83,16 @@ def _sample_pools(now_ms: int) -> list[dict[str, Any]]:
         {
             "symbol": "PULSE", "name": "Pulse Sample", "dex": "meteora",
             "address": "SAMPLEpulse3333333333333333333333333333333",
-            "liquidity_usd": 54_000, "volume24_usd": 288_000,
+            "liquidity_usd": 68_000, "volume24_usd": 420_000,
             "price_change24": 42.0, "buys24": 1_510, "sells24": 1_180,
-            "fdv_usd": 1_650_000, "pair_created_ms": now_ms - 30 * hour,
+            "fdv_usd": 1_650_000, "pair_created_ms": now_ms - 96 * hour,
             "url": "",
         },
         {
             "symbol": "HARBOR", "name": "Harbor Sample", "dex": "raydium",
             "address": "SAMPLEharbor444444444444444444444444444444",
-            "liquidity_usd": 320_000, "volume24_usd": 205_000,
-            "price_change24": 2.1, "buys24": 430, "sells24": 405,
+            "liquidity_usd": 320_000, "volume24_usd": 90_000,
+            "price_change24": 2.1, "buys24": 150, "sells24": 140,
             "fdv_usd": 9_700_000, "pair_created_ms": now_ms - 24 * 64 * hour,
             "url": "",
         },
@@ -203,20 +203,28 @@ def score_pool(pool: dict[str, Any], now_ms: int) -> dict[str, Any]:
     created_ms = int(pool.get("pair_created_ms") or now_ms)
     age_hours = max(0.0, (now_ms - created_ms) / 3_600_000)
 
-    liquidity = min(25.0, 25 * _log10(reserve) / _log10(100_000))
-    volume = min(25.0, 25 * _log10(vol24) / _log10(1_000_000))
-    momentum = (min(100.0, max(-50.0, chg24)) + 50) / 150 * 20
+    # Calm-first weights: depth and age dominate; momentum is a minor
+    # signal and parabolic moves are penalized, not rewarded.
+    liquidity = min(30.0, 30 * _log10(reserve) / _log10(1_000_000))
+    volume = min(20.0, 20 * _log10(vol24) / _log10(1_000_000))
+    momentum = (min(50.0, max(-50.0, chg24)) + 50) / 100 * 10
+    if chg24 > 50:  # parabolic: reversal risk eats the momentum credit
+        momentum = max(0.0, momentum - min(6.0, (chg24 - 50) / 25))
     activity = min(15.0, 15 * _log10(txns) / _log10(5_000))
     if age_hours < 1:
         maturity = 2.0
     elif age_hours < 6:
         maturity = 5.0
     elif age_hours < 24:
-        maturity = 8.0
+        maturity = 9.0
+    elif age_hours < 72:
+        maturity = 14.0
     elif age_hours < 168:
-        maturity = 12.0
+        maturity = 19.0
+    elif age_hours < 720:
+        maturity = 22.0
     else:
-        maturity = 15.0
+        maturity = 25.0
 
     total = liquidity + volume + momentum + activity + maturity
     return {
@@ -382,17 +390,22 @@ def fetch_live_pools(query: str = "solana", timeout: float = LIVE_TIMEOUT_SECOND
         p for p in (_normalize_dexscreener_pair(x) for x in raw_pairs)
         if p and p["liquidity_usd"] > 0
     ]
-    # One entry per token: keep the deepest pool for each mint.
+    # One entry per token: keep the pool with the best depth + activity
+    # (a deep but dead pool, e.g. $2.5B liquidity / $36 volume, must not
+    # shadow the token's actually traded pool).
+    def _depth_activity(p: dict[str, Any]) -> float:
+        return _log10(p["liquidity_usd"]) + _log10(p["volume24_usd"] + 1)
+
     best: dict[str, dict[str, Any]] = {}
     for pool in pools:
         key = pool["address"] or pool["symbol"]
-        if key not in best or pool["liquidity_usd"] > best[key]["liquidity_usd"]:
+        if key not in best or _depth_activity(pool) > _depth_activity(best[key]):
             best[key] = pool
-    # Collapse same-token variants (e.g. many SOL mints) to the deepest
+    # Collapse same-token variants (e.g. many SOL mints) to their best
     # pool so the candidate set itself is diverse, not just the picks.
     result: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
-    for pool in sorted(best.values(), key=lambda p: p["liquidity_usd"], reverse=True):
+    for pool in sorted(best.values(), key=_depth_activity, reverse=True):
         keys = _token_keys(pool)
         if keys & seen_keys:
             continue
@@ -460,8 +473,8 @@ def rank_pools(
         scored.append(entry)
 
     if safer:
-        # Penalize each risk flag so calmer pools rise to the top.
-        scored.sort(key=lambda e: e["score"] - 6 * len(e["risk_flags"]), reverse=True)
+        # Penalize each risk flag hard so calmer pools rise to the top.
+        scored.sort(key=lambda e: e["score"] - 10 * len(e["risk_flags"]), reverse=True)
     else:
         scored.sort(key=lambda e: e["score"], reverse=True)
 
@@ -469,14 +482,57 @@ def rank_pools(
     # different mints) collapse to their highest-scored pool, so the picks
     # and the alternate are always distinct tokens.
     unique = _dedupe_scored(scored)
-    picks = unique[:top_n]
-    rest = unique[top_n:]
+
+    # Default picks must clear a calm-eligibility floor (established and
+    # liquid); boosted parabolic memecoins may rank lower / as alternate,
+    # not as the headline. "Safer picks" tightens the floor further. If
+    # too few candidates clear it, relax stepwise — never return fewer
+    # than top_n while candidates exist — and label the relaxation.
+    tiers = (
+        [(100_000, 168), (50_000, 24), (25_000, 6), (0, 0)]
+        if safer
+        else [(50_000, 24), (25_000, 6), (10_000, 1), (0, 0)]
+    )
+    picks: list[dict[str, Any]] = []
+    eligibility_note: Optional[str] = None
+    for tier_idx, (floor_liq, floor_age) in enumerate(tiers):
+        eligible = [
+            e for e in unique
+            if e["liquidity_usd"] >= floor_liq and e["age_hours"] >= floor_age
+        ]
+        if len(eligible) >= top_n or tier_idx == len(tiers) - 1:
+            picks = eligible[:top_n]
+            if tier_idx > 0 and picks:
+                eligibility_note = (
+                    "Few established liquid pools in this scan, so the "
+                    f"eligibility floor was relaxed to liquidity >= "
+                    f"{fmt_usd(floor_liq)} and pool age >= {fmt_age(floor_age)}; "
+                    "treat newer / thinner picks with extra caution."
+                )
+            break
+    if len(picks) < top_n:  # fewer candidates than top_n overall
+        picks = unique[:top_n]
+    picked_ids = {id(e) for e in picks}
+    rest = [e for e in unique if id(e) not in picked_ids]
     alternate = None
     if rest:
-        # Alternate = the calmest remaining token (fewest flags, then score),
-        # so it is a genuine fallback when the top pick looks too risky.
-        alternate = sorted(rest, key=lambda e: (len(e["risk_flags"]), -e["score"]))[0]
-    return {"picks": picks, "alternate": alternate, "considered": len(scored)}
+        # Alternate = calmest distinct remaining token: eligible-floor
+        # pools first, then fewest flags, then score.
+        floor_liq, floor_age = tiers[0]
+        alternate = sorted(
+            rest,
+            key=lambda e: (
+                not (e["liquidity_usd"] >= floor_liq and e["age_hours"] >= floor_age),
+                len(e["risk_flags"]),
+                -e["score"],
+            ),
+        )[0]
+    return {
+        "picks": picks,
+        "alternate": alternate,
+        "considered": len(scored),
+        "eligibility_note": eligibility_note,
+    }
 
 
 def run_research(
@@ -529,6 +585,7 @@ def run_research(
         "picks": ranked["picks"],
         "alternate": ranked["alternate"],
         "considered": ranked["considered"],
+        "eligibility_note": ranked.get("eligibility_note"),
         "latency_ms": int((time.perf_counter() - started) * 1000),
     }
 
@@ -574,6 +631,9 @@ def format_reply(result: dict[str, Any]) -> str:
         )
         lines.append("")
 
+    if result.get("eligibility_note"):
+        lines.append(f"⚠️ {result['eligibility_note']}")
+        lines.append("")
     if not result["picks"]:
         lines.append("No pools matched your filters. Try lowering the minimum liquidity.")
     for idx, pick in enumerate(result["picks"], start=1):
