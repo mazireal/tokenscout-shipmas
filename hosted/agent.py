@@ -643,14 +643,14 @@ try:
         # 2. Session frames + user text.
         for item in msg.content:
             if isinstance(item, StartSessionContent):
-                ctx.logger.info("chat session started (msg_id=%s)", msg.msg_id)
+                ctx.logger.info(f"chat session started (msg_id={msg.msg_id})")
             elif isinstance(item, EndSessionContent):
-                ctx.logger.info("chat session ended (msg_id=%s)", msg.msg_id)
+                ctx.logger.info(f"chat session ended (msg_id={msg.msg_id})")
         user_text = extract_user_text(msg.content)
         if not user_text:
             return
         # 3. Telemetry + specialist tool under the SLA guard.
-        ctx.logger.info("handling inbound text (%d chars)", len(user_text))
+        ctx.logger.info(f"handling inbound text ({len(user_text)} chars)")
         reply_text = await handle_user_query(user_text, sender=sender)
         await ctx.send(
             sender,
@@ -663,7 +663,7 @@ try:
 
     @chat_proto.on_message(ChatAcknowledgement)
     async def on_ack(ctx: Context, sender: str, msg: ChatAcknowledgement):
-        ctx.logger.debug("ack for %s", msg.acknowledged_msg_id)
+        ctx.logger.debug(f"ack for {msg.acknowledged_msg_id}")
 
     agent.include(chat_proto, publish_manifest=True)
 
