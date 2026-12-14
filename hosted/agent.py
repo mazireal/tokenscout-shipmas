@@ -14,9 +14,11 @@ and an alternate pick. If live data is unavailable it answers from
 bundled sample data and labels the result simulated. Research only —
 not financial advice.
 
-Example prompt:
+Example prompts:
     Research Solana tokens now: give me your top 3 ranked picks with
     reasons and risk flags.
+    Deep-dive this token: <Solana mint address>  (one-token report:
+    price, liquidity, FDV, score, risk flags, verdict)
 
 Hosted conventions: Agent() with no seed/mailbox/port (Agentverse manages
 identity and hosting), AgentChatProtocol with immediate acknowledgement,
@@ -320,6 +322,8 @@ def _normalize_dexscreener_pair(pair: dict[str, Any]) -> Optional[dict[str, Any]
         "buys24": int(txns24.get("buys") or 0),
         "sells24": int(txns24.get("sells") or 0),
         "fdv_usd": float(pair.get("fdv") or 0),
+        "market_cap_usd": float(pair.get("marketCap") or 0),
+        "price_usd": float(pair.get("priceUsd") or 0),
         "pair_created_ms": int(pair.get("pairCreatedAt") or 0),
         "url": str(pair.get("url") or ""),
     }
@@ -540,13 +544,32 @@ def run_research(
     *,
     live: bool = True,
     fetcher: Optional[Callable[[], list[dict[str, Any]]]] = None,
+    pair_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
     now_ms: Optional[int] = None,
 ) -> dict[str, Any]:
     """
-    Run one research job. Tries the live DexScreener tool call first; on any
-    failure falls back to sample data and labels the result simulated.
+    Run one research job. A Solana mint address in the message routes to a
+    one-token deep-dive (live only, never sample data). Otherwise tries the
+    live DexScreener scan first; on any failure falls back to sample data
+    and labels the result simulated.
     """
     started = time.perf_counter()
+    addresses = extract_mint_addresses(request_text)
+    if addresses:
+        if live or pair_fetcher is not None:
+            result = deep_dive(addresses[0], pair_fetcher=pair_fetcher, now_ms=now_ms)
+        else:
+            result = {
+                "kind": "deep_dive", "address": addresses[0], "found": False,
+                "error": "live data is disabled for this run",
+            }
+        result["agent"] = AGENT_NAME
+        result["request"] = request_text
+        result["source"] = "dexscreener-live"
+        result["simulated"] = False
+        result["extra_addresses"] = len(addresses) - 1
+        result["latency_ms"] = int((time.perf_counter() - started) * 1000)
+        return result
     params = parse_request(request_text)
     now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
 
@@ -591,6 +614,177 @@ def run_research(
 
 
 # --------------------------------------------------------------------------
+# Deep-dive by token address (v5): paste a Solana mint address, get a
+# structured report on that one token instead of a market scan.
+# --------------------------------------------------------------------------
+
+# Base58 alphabet (no 0, O, I, l); Solana mint addresses are 32-44 chars.
+_MINT_RE = re.compile(r"(?<![A-Za-z0-9])[1-9A-HJ-NP-Za-km-z]{32,44}(?![A-Za-z0-9])")
+
+
+def extract_mint_addresses(text: str) -> list[str]:
+    """Solana mint-address candidates in a chat message, in order."""
+    found: list[str] = []
+    for match in _MINT_RE.finditer(text or ""):
+        address = match.group(0)
+        if address not in found:
+            found.append(address)
+    return found
+
+
+def fetch_token_pairs(address: str, timeout: float = LIVE_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
+    """Raw DexScreener pairs for one token address. Raises on failure."""
+    payload = _dex_get_json(DEXSCREENER_TOKENS_URL.format(addresses=address), timeout)
+    if isinstance(payload, dict):
+        return payload.get("pairs") or []
+    return []
+
+
+def _verdict(pool: dict[str, Any], scored: dict[str, Any], flags: list[str]) -> tuple[str, str]:
+    """avoid / watch / calm candidate, with the deciding reason."""
+    inp = scored["inputs"]
+    reserve, age, score = inp["reserve"], inp["age_hours"], scored["total"]
+    if reserve < 10_000:
+        return "avoid", f"liquidity is only {fmt_usd(reserve)} — exits can move the price hard"
+    if age < 24:
+        return "avoid", f"the deepest pool is only {fmt_age(age)} old — too new to trust"
+    if score >= 70 and reserve >= 50_000 and not flags:
+        return "calm candidate", "deep liquidity, established pool, no major risk flags"
+    if flags:
+        return "watch", "it trades, but the risk flags above need to clear first"
+    return "watch", f"score {score:.1f}/100 is mid-range — neither clearly calm nor clearly dangerous"
+
+
+def deep_dive(
+    address: str,
+    *,
+    pair_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
+    now_ms: Optional[int] = None,
+) -> dict[str, Any]:
+    """
+    Structured report on one token mint. Never fabricates: a failed fetch
+    or a token with no Solana base pair returns an honest error result.
+    """
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    try:
+        raw_pairs = (pair_fetcher or fetch_token_pairs)(address)
+    except Exception as exc:  # network, timeout, bad payload
+        return {
+            "kind": "deep_dive", "address": address, "found": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    pools = []
+    for pair in raw_pairs or []:
+        pool = _normalize_dexscreener_pair(pair)
+        # Only pairs where the queried mint is the base token; a pair that
+        # merely quotes it (e.g. SOL as quote) describes a different token.
+        if pool and pool["address"] == address:
+            pools.append(pool)
+    if not pools:
+        return {"kind": "deep_dive", "address": address, "found": False, "error": None}
+    pool = max(pools, key=lambda p: p["liquidity_usd"])  # deepest liquidity
+    scored = score_pool(pool, now_ms)
+    flags = risk_flags(pool, scored)
+    verdict, verdict_reason = _verdict(pool, scored, flags)
+    return {
+        "kind": "deep_dive",
+        "address": address,
+        "found": True,
+        "error": None,
+        "pairs_considered": len(pools),
+        "pool": pool,
+        "score": scored["total"],
+        "breakdown": scored["breakdown"],
+        "age_hours": scored["inputs"]["age_hours"],
+        "reason": reason_line(pool, scored),
+        "risk_flags": flags,
+        "verdict": verdict,
+        "verdict_reason": verdict_reason,
+    }
+
+
+def _fmt_price(price: float) -> str:
+    if price <= 0:
+        return "not reported"
+    if price >= 1:
+        return f"${price:,.4f}".rstrip("0").rstrip(".")
+    return f"${price:.8f}".rstrip("0").rstrip(".")
+
+
+def format_deep_dive(result: dict[str, Any]) -> str:
+    """Structured one-token report; honest empty/error states, no invented data."""
+    address = result["address"]
+    lines = [f"### {AGENT_NAME} — token deep-dive", ""]
+    if not result["found"]:
+        if result.get("error"):
+            lines.append(
+                f"I could not fetch live data for `{address}` "
+                f"({result['error']}). Nothing was estimated or filled in."
+            )
+        else:
+            lines.append(
+                f"DexScreener returned no Solana pair with `{address}` as the "
+                "base token. The address may be wrong, not yet trading, or "
+                "only quoted against other tokens."
+            )
+        lines.append("")
+        lines.append(
+            "Check the mint address and ask again, or send `top 3` for a "
+            "market scan instead. Research only — not financial advice."
+        )
+        lines.append("")
+        lines.append(
+            f"`agent: {AGENT_NAME} | source: dexscreener-live | "
+            f"latency: {result.get('latency_ms', 0)} ms`"
+        )
+        return "\n".join(lines)
+
+    pool = result["pool"]
+    b = result["breakdown"]
+    lines.append(f"**{pool['name']} ({pool['symbol']}) — score {result['score']:.1f}/100** "
+                 f"(liquidity {b['liquidity']:.0f} · volume {b['volume']:.0f} · "
+                 f"momentum {b['momentum']:.0f} · activity {b['activity']:.0f} · "
+                 f"maturity {b['maturity']:.0f})")
+    lines.append(f"   Mint: `{address}`")
+    lines.append(f"   {result['reason']}")
+    facts = [
+        f"Price {_fmt_price(float(pool.get('price_usd') or 0))}",
+        f"liquidity {fmt_usd(pool['liquidity_usd'])}",
+        f"24h volume {fmt_usd(pool['volume24_usd'])}",
+        f"24h change {pool['price_change24']:+.1f}%",
+        f"pool age {fmt_age(result['age_hours'])}",
+    ]
+    if pool.get("fdv_usd"):
+        facts.append(f"FDV {fmt_usd(pool['fdv_usd'])}")
+    if pool.get("market_cap_usd"):
+        facts.append(f"market cap {fmt_usd(pool['market_cap_usd'])}")
+    lines.append("   " + " · ".join(facts))
+    lines.append(
+        f"   Deepest of {result['pairs_considered']} Solana pair(s)"
+        + (f" on {pool['dex']}" if pool.get("dex") else "")
+        + "."
+    )
+    if result["risk_flags"]:
+        lines.append("   ⚠️ " + " · ".join(result["risk_flags"]))
+    else:
+        lines.append("   No major risk flags from the checks I run.")
+    lines.append(f"   **Verdict: {result['verdict']}** — {result['verdict_reason']}.")
+    if pool.get("url"):
+        lines.append(f"   {pool['url']}")
+    lines.append("")
+    lines.append(
+        "Paste another mint address for a deep-dive, or `top 3` / "
+        "`safer picks` for a market scan. Research only — not financial advice."
+    )
+    lines.append("")
+    lines.append(
+        f"`agent: {AGENT_NAME} | source: dexscreener-live | "
+        f"latency: {result.get('latency_ms', 0)} ms`"
+    )
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
 # Reply formatting (ASI:One chat card friendly)
 # --------------------------------------------------------------------------
 
@@ -617,6 +811,8 @@ def _pick_lines(label: str, pick: dict[str, Any]) -> list[str]:
 
 def format_reply(result: dict[str, Any]) -> str:
     """Structured reply with the agent name printed, per the playbook."""
+    if result.get("kind") == "deep_dive":
+        return format_deep_dive(result)
     lines = [f"### {AGENT_NAME} — Solana token research", ""]
     if result["simulated"]:
         lines.append(
@@ -650,7 +846,8 @@ def format_reply(result: dict[str, Any]) -> str:
         lines.append("")
 
     lines.append(
-        "Reply `top 5`, `liquidity over 50k`, or `safer picks` to refine. "
+        "Reply `top 5`, `liquidity over 50k`, or `safer picks` to refine, "
+        "or paste a token mint address for a deep-dive. "
         "Research only — not financial advice."
     )
     lines.append("")

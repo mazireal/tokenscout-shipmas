@@ -467,5 +467,102 @@ class TestLiveFetchDiversity(unittest.TestCase):
                 scout.fetch_live_pools()
 
 
+MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"  # BONK mint (fixture only)
+
+
+def _fixture_pair(address=MINT, liquidity=850_000, age_days=400, **over):
+    pair = {
+        "chainId": "solana", "dexId": "raydium",
+        "url": "https://dexscreener.com/solana/fixturepair",
+        "baseToken": {"address": address, "name": "Bonk", "symbol": "BONK"},
+        "quoteToken": {"address": "So11111111111111111111111111111111111111112",
+                       "name": "Wrapped SOL", "symbol": "SOL"},
+        "priceUsd": "0.00001234",
+        "txns": {"h24": {"buys": 4200, "sells": 3900}},
+        "volume": {"h24": 2_400_000},
+        "priceChange": {"h24": 3.2},
+        "liquidity": {"usd": liquidity},
+        "fdv": 812_000_000, "marketCap": 800_000_000,
+        "pairCreatedAt": NOW_MS - age_days * 86_400_000,
+    }
+    pair.update(over)
+    return pair
+
+
+class TestDeepDive(unittest.TestCase):
+    """v5: paste a mint address -> structured one-token report."""
+
+    def test_address_detection(self):
+        self.assertEqual(scout.extract_mint_addresses(f"deep-dive {MINT} please"), [MINT])
+        self.assertEqual(scout.extract_mint_addresses("top 3 safer picks"), [])
+        # 0/O/I/l are not base58; too-short and embedded-in-longer strings miss.
+        self.assertEqual(scout.extract_mint_addresses("0OIl" + "1" * 40), [])
+        self.assertEqual(scout.extract_mint_addresses("abc123"), [])
+        self.assertEqual(scout.extract_mint_addresses("x" + MINT + "y"), [])
+
+    def test_report_from_fixture_pair(self):
+        shallow = _fixture_pair(liquidity=5_000)
+        other_chain = _fixture_pair(chainId="ethereum", liquidity=9_000_000)
+        quoted_only = _fixture_pair(liquidity=9_000_000)
+        quoted_only["baseToken"] = {"address": "OtherMint11111111111111111111111111111111",
+                                    "name": "Other", "symbol": "OTH"}
+        result = scout.run_research(
+            f"check {MINT}", pair_fetcher=lambda a: [shallow, _fixture_pair(), other_chain, quoted_only],
+            now_ms=NOW_MS,
+        )
+        self.assertEqual(result["kind"], "deep_dive")
+        self.assertTrue(result["found"])
+        self.assertFalse(result["simulated"])
+        self.assertEqual(result["pairs_considered"], 2)  # deepest Solana base pair wins
+        self.assertEqual(result["pool"]["liquidity_usd"], 850_000)
+        reply = scout.format_reply(result)
+        for needle in ("Bonk (BONK)", "score", "Price $0.00001234", "liquidity $850.0k",
+                       "FDV $812.0M", "market cap $800.0M", "Verdict: calm candidate",
+                       "https://dexscreener.com/solana/fixturepair", "not financial advice"):
+            self.assertIn(needle, reply)
+
+    def test_risky_token_verdict_avoid(self):
+        young = _fixture_pair(liquidity=4_000, age_days=0)
+        result = scout.deep_dive(MINT, pair_fetcher=lambda a: [young], now_ms=NOW_MS)
+        self.assertEqual(result["verdict"], "avoid")
+        self.assertTrue(result["risk_flags"])
+
+    def test_not_found_is_honest(self):
+        result = scout.run_research(f"check {MINT}", pair_fetcher=lambda a: [], now_ms=NOW_MS)
+        self.assertFalse(result["found"])
+        reply = scout.format_reply(result)
+        self.assertIn("no Solana pair", reply)
+        self.assertIn("ask again", reply)
+        self.assertNotIn("score", reply.split("Mint")[0].lower().replace("deep-dive", ""))
+
+    def test_fetch_failure_is_honest(self):
+        def boom(address):
+            raise TimeoutError("dexscreener slow")
+        result = scout.run_research(f"check {MINT}", pair_fetcher=boom, now_ms=NOW_MS)
+        self.assertFalse(result["found"])
+        reply = scout.format_reply(result)
+        self.assertIn("could not fetch", reply)
+        self.assertIn("Nothing was estimated", reply)
+
+    def test_scan_unchanged_without_address(self):
+        result = scout.run_research(scout.EXAMPLE_PROMPT, live=False, now_ms=NOW_MS)
+        self.assertNotEqual(result.get("kind"), "deep_dive")
+        self.assertEqual(len(result["picks"]), 3)
+        self.assertIn("paste a token mint address", scout.format_reply(result))
+
+    def test_hosted_deep_dive_matches(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(__file__), "..", "hosted", "agent.py")
+        spec = importlib.util.spec_from_file_location("hosted_agent_v5", path)
+        hosted = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hosted)
+        self.assertEqual(hosted.extract_mint_addresses(f"check {MINT}"), [MINT])
+        result = hosted.run_research(f"check {MINT}",
+                                     pair_fetcher=lambda a: [_fixture_pair()],
+                                     now_ms=NOW_MS)
+        self.assertTrue(result["found"])
+        self.assertIn("Verdict: calm candidate", hosted.format_reply(result))
+
+
 if __name__ == "__main__":
     unittest.main()
