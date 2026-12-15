@@ -564,5 +564,101 @@ class TestDeepDive(unittest.TestCase):
         self.assertIn("Verdict: calm candidate", hosted.format_reply(result))
 
 
+MINT_B = "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm"  # WIF mint (fixture only)
+
+
+def _pair_b(**over):
+    pair = _fixture_pair(address=MINT_B, liquidity=300_000, age_days=200)
+    pair["baseToken"] = {"address": MINT_B, "name": "dogwifhat", "symbol": "WIF"}
+    pair.update(over)
+    return pair
+
+
+class TestCompare(unittest.TestCase):
+    """v6: two mint addresses -> side-by-side table + winner verdict."""
+
+    def _fetcher(self, pairs_by_mint):
+        return lambda a: pairs_by_mint.get(a, [])
+
+    def test_two_mints_route_to_compare_with_winner(self):
+        fetcher = self._fetcher({MINT: [_fixture_pair()], MINT_B: [_pair_b()]})
+        result = scout.run_research(
+            f"compare {MINT} vs {MINT_B}", pair_fetcher=fetcher, now_ms=NOW_MS
+        )
+        self.assertEqual(result["kind"], "compare")
+        self.assertTrue(result["found"])
+        self.assertFalse(result["simulated"])
+        self.assertEqual(result["extra_addresses"], 0)
+        self.assertIsNotNone(result["winner"])
+        self.assertEqual(result["winner"]["address"], MINT)  # deeper + older
+        reply = scout.format_reply(result)
+        for needle in ("token compare", "Bonk (BONK) vs dogwifhat (WIF)",
+                       "| Metric | BONK | WIF |", "| Liquidity | $850.0k | $300.0k |",
+                       "| Score |", "| Verdict |", "| Risk flags |",
+                       "Winner: Bonk (BONK)", "not financial advice"):
+            self.assertIn(needle, reply)
+
+    def test_verdict_tier_beats_raw_score(self):
+        # Young thin token cannot win on momentum alone: avoid < calm.
+        young = _fixture_pair(address=MINT_B, liquidity=4_000, age_days=200)
+        young["baseToken"] = {"address": MINT_B, "name": "dogwifhat", "symbol": "WIF"}
+        young["pairCreatedAt"] = NOW_MS - 3_600_000
+        fetcher = self._fetcher({MINT: [_fixture_pair()], MINT_B: [young]})
+        result = scout.compare_tokens(MINT, MINT_B, pair_fetcher=fetcher, now_ms=NOW_MS)
+        self.assertEqual(result["right"]["verdict"], "avoid")
+        self.assertEqual(result["winner"]["address"], MINT)
+        self.assertIn("verdict calm candidate beats avoid", result["winner_reasons"][0])
+
+    def test_near_tie_is_called_a_tie(self):
+        twin = _fixture_pair(address=MINT_B)
+        twin["baseToken"] = {"address": MINT_B, "name": "Bonk Twin", "symbol": "BONK2"}
+        fetcher = self._fetcher({MINT: [_fixture_pair()], MINT_B: [twin]})
+        result = scout.compare_tokens(MINT, MINT_B, pair_fetcher=fetcher, now_ms=NOW_MS)
+        self.assertIsNone(result["winner"])
+        self.assertIn("too close to call", scout.format_reply(result))
+
+    def test_one_unknown_mint_is_honest(self):
+        fetcher = self._fetcher({MINT: [_fixture_pair()]})
+        result = scout.run_research(
+            f"{MINT} vs {MINT_B}", pair_fetcher=fetcher, now_ms=NOW_MS
+        )
+        self.assertFalse(result["found"])
+        self.assertIsNone(result["winner"])
+        reply = scout.format_reply(result)
+        self.assertIn("No winner declared", reply)
+        self.assertIn(MINT_B, reply)
+        self.assertIn("Bonk (BONK)", reply)  # found side still reported
+
+    def test_fetch_failure_is_honest(self):
+        def boom(address):
+            raise TimeoutError("dexscreener slow")
+        result = scout.compare_tokens(MINT, MINT_B, pair_fetcher=boom, now_ms=NOW_MS)
+        self.assertFalse(result["found"])
+        reply = scout.format_reply(result)
+        self.assertIn("could not fetch", reply)
+        self.assertIn("nothing was estimated", reply)
+
+    def test_single_mint_and_scan_unchanged(self):
+        fetcher = self._fetcher({MINT: [_fixture_pair()]})
+        single = scout.run_research(f"check {MINT}", pair_fetcher=fetcher, now_ms=NOW_MS)
+        self.assertEqual(single["kind"], "deep_dive")
+        scan = scout.run_research(scout.EXAMPLE_PROMPT, live=False, now_ms=NOW_MS)
+        self.assertNotEqual(scan.get("kind"), "compare")
+        self.assertIn("two mints to compare", scout.format_reply(scan))
+
+    def test_hosted_compare_matches(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(__file__), "..", "hosted", "agent.py")
+        spec = importlib.util.spec_from_file_location("hosted_agent_v6", path)
+        hosted = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hosted)
+        fetcher = self._fetcher({MINT: [_fixture_pair()], MINT_B: [_pair_b()]})
+        result = hosted.run_research(
+            f"compare {MINT} vs {MINT_B}", pair_fetcher=fetcher, now_ms=NOW_MS
+        )
+        self.assertEqual(result["kind"], "compare")
+        self.assertIn("Winner: Bonk (BONK)", hosted.format_reply(result))
+
+
 if __name__ == "__main__":
     unittest.main()

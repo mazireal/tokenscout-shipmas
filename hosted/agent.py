@@ -548,8 +548,9 @@ def run_research(
     now_ms: Optional[int] = None,
 ) -> dict[str, Any]:
     """
-    Run one research job. A Solana mint address in the message routes to a
-    one-token deep-dive (live only, never sample data). Otherwise tries the
+    Run one research job. One Solana mint address routes to a one-token
+    deep-dive, two route to a head-to-head compare (both live only, never
+    sample data). Otherwise tries the
     live DexScreener scan first; on any failure falls back to sample data
     and labels the result simulated.
     """
@@ -557,7 +558,23 @@ def run_research(
     addresses = extract_mint_addresses(request_text)
     if addresses:
         if live or pair_fetcher is not None:
-            result = deep_dive(addresses[0], pair_fetcher=pair_fetcher, now_ms=now_ms)
+            if len(addresses) >= 2:
+                result = compare_tokens(
+                    addresses[0], addresses[1],
+                    pair_fetcher=pair_fetcher, now_ms=now_ms,
+                )
+            else:
+                result = deep_dive(addresses[0], pair_fetcher=pair_fetcher, now_ms=now_ms)
+        elif len(addresses) >= 2:
+            stub = lambda a: {  # noqa: E731
+                "kind": "deep_dive", "address": a, "found": False,
+                "error": "live data is disabled for this run",
+            }
+            result = {
+                "kind": "compare", "addresses": addresses[:2],
+                "left": stub(addresses[0]), "right": stub(addresses[1]),
+                "found": False, "winner": None, "winner_reasons": [],
+            }
         else:
             result = {
                 "kind": "deep_dive", "address": addresses[0], "found": False,
@@ -567,7 +584,7 @@ def run_research(
         result["request"] = request_text
         result["source"] = "dexscreener-live"
         result["simulated"] = False
-        result["extra_addresses"] = len(addresses) - 1
+        result["extra_addresses"] = max(0, len(addresses) - (2 if len(addresses) >= 2 else 1))
         result["latency_ms"] = int((time.perf_counter() - started) * 1000)
         return result
     params = parse_request(request_text)
@@ -773,7 +790,7 @@ def format_deep_dive(result: dict[str, Any]) -> str:
         lines.append(f"   {pool['url']}")
     lines.append("")
     lines.append(
-        "Paste another mint address for a deep-dive, or `top 3` / "
+        "Paste another mint for a deep-dive, two mints to compare, or `top 3` / "
         "`safer picks` for a market scan. Research only — not financial advice."
     )
     lines.append("")
@@ -783,6 +800,179 @@ def format_deep_dive(result: dict[str, Any]) -> str:
     )
     return "\n".join(lines)
 
+
+
+# --------------------------------------------------------------------------
+# Compare mode (v6): two mint addresses -> side-by-side table + winner.
+# Reuses the v5 deep-dive fetch/score for each side; never fabricates.
+# --------------------------------------------------------------------------
+
+_VERDICT_RANK = {"avoid": 0, "watch": 1, "calm candidate": 2}
+
+
+def _compare_winner(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
+    """Clear winner by verdict tier, then score; near-ties are called ties."""
+    reasons: list[str] = []
+    lv, rv = _VERDICT_RANK[left["verdict"]], _VERDICT_RANK[right["verdict"]]
+    ls, rs = left["score"], right["score"]
+    if lv != rv:
+        winner, loser = (left, right) if lv > rv else (right, left)
+        reasons.append(
+            f"verdict {winner['verdict']} beats {loser['verdict']}"
+        )
+    elif abs(ls - rs) < 2.0:
+        return {"winner": None, "reasons": [
+            f"scores {ls:.1f} vs {rs:.1f} are within 2 points and both "
+            f"verdicts are {left['verdict']} — too close to call"
+        ]}
+    else:
+        winner, loser = (left, right) if ls > rs else (right, left)
+        reasons.append(f"higher score ({winner['score']:.1f} vs {loser['score']:.1f})")
+    wp, lp = winner["pool"], loser["pool"]
+    if wp["liquidity_usd"] > lp["liquidity_usd"]:
+        reasons.append(
+            f"deeper liquidity ({fmt_usd(wp['liquidity_usd'])} vs "
+            f"{fmt_usd(lp['liquidity_usd'])})"
+        )
+    if winner["age_hours"] > loser["age_hours"]:
+        reasons.append(
+            f"older pool ({fmt_age(winner['age_hours'])} vs "
+            f"{fmt_age(loser['age_hours'])})"
+        )
+    if len(winner["risk_flags"]) < len(loser["risk_flags"]):
+        reasons.append(
+            f"fewer risk flags ({len(winner['risk_flags'])} vs "
+            f"{len(loser['risk_flags'])})"
+        )
+    return {"winner": winner, "reasons": reasons}
+
+
+def compare_tokens(
+    address_a: str,
+    address_b: str,
+    *,
+    pair_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
+    now_ms: Optional[int] = None,
+) -> dict[str, Any]:
+    """Head-to-head report on two mints. Honest failure if either is unknown."""
+    left = deep_dive(address_a, pair_fetcher=pair_fetcher, now_ms=now_ms)
+    right = deep_dive(address_b, pair_fetcher=pair_fetcher, now_ms=now_ms)
+    result: dict[str, Any] = {
+        "kind": "compare",
+        "addresses": [address_a, address_b],
+        "left": left,
+        "right": right,
+        "found": bool(left["found"] and right["found"]),
+        "winner": None,
+        "winner_reasons": [],
+    }
+    if result["found"]:
+        outcome = _compare_winner(left, right)
+        result["winner"] = outcome["winner"]
+        result["winner_reasons"] = outcome["reasons"]
+    return result
+
+
+def _compare_cell(result: dict[str, Any], key: str) -> str:
+    pool = result["pool"]
+    if key == "price":
+        return _fmt_price(float(pool.get("price_usd") or 0))
+    if key == "liquidity":
+        return fmt_usd(pool["liquidity_usd"])
+    if key == "fdv":
+        return fmt_usd(pool["fdv_usd"]) if pool.get("fdv_usd") else "not reported"
+    if key == "volume":
+        return fmt_usd(pool["volume24_usd"])
+    if key == "change":
+        return f"{pool['price_change24']:+.1f}%"
+    if key == "age":
+        return fmt_age(result["age_hours"])
+    if key == "score":
+        return f"{result['score']:.1f}/100"
+    if key == "verdict":
+        return result["verdict"]
+    if key == "flags":
+        return " · ".join(result["risk_flags"]) if result["risk_flags"] else "none"
+    return ""
+
+
+def format_compare(result: dict[str, Any]) -> str:
+    """Side-by-side table + winner verdict; honest empty/error states."""
+    left, right = result["left"], result["right"]
+    lines = [f"### {AGENT_NAME} — token compare", ""]
+    if not result["found"]:
+        for side in (left, right):
+            if side["found"]:
+                pool = side["pool"]
+                lines.append(
+                    f"**{pool['name']} ({pool['symbol']})** — score "
+                    f"{side['score']:.1f}/100, verdict {side['verdict']}."
+                )
+            elif side.get("error"):
+                lines.append(
+                    f"I could not fetch live data for `{side['address']}` "
+                    f"({side['error']})."
+                )
+            else:
+                lines.append(
+                    f"DexScreener returned no Solana pair with "
+                    f"`{side['address']}` as the base token."
+                )
+        lines.append("")
+        lines.append(
+            "No winner declared — a comparison needs live data for both "
+            "tokens, and nothing was estimated or filled in. Check both "
+            "mint addresses and ask again. Research only — not financial advice."
+        )
+        lines.append("")
+        lines.append(
+            f"`agent: {AGENT_NAME} | source: dexscreener-live | "
+            f"latency: {result.get('latency_ms', 0)} ms`"
+        )
+        return "\n".join(lines)
+
+    lp, rp = left["pool"], right["pool"]
+    lines.append(f"**{lp['name']} ({lp['symbol']}) vs {rp['name']} ({rp['symbol']})**")
+    lines.append(f"   `{left['address']}` vs `{right['address']}`")
+    lines.append("")
+    lines.append(f"| Metric | {lp['symbol']} | {rp['symbol']} |")
+    lines.append("|---|---|---|")
+    for label, key in (
+        ("Price", "price"), ("Liquidity", "liquidity"), ("FDV", "fdv"),
+        ("24h volume", "volume"), ("24h change", "change"),
+        ("Pool age", "age"), ("Score", "score"), ("Verdict", "verdict"),
+        ("Risk flags", "flags"),
+    ):
+        lines.append(
+            f"| {label} | {_compare_cell(left, key)} | {_compare_cell(right, key)} |"
+        )
+    lines.append("")
+    winner = result["winner"]
+    if winner is None:
+        lines.append(
+            "**Winner: too close to call** — " + "; ".join(result["winner_reasons"]) + "."
+        )
+    else:
+        wp = winner["pool"]
+        lines.append(
+            f"**Winner: {wp['name']} ({wp['symbol']})** — "
+            + "; ".join(result["winner_reasons"]) + "."
+        )
+    for side in (left, right):
+        if side["pool"].get("url"):
+            lines.append(f"   {side['pool']['symbol']}: {side['pool']['url']}")
+    lines.append("")
+    lines.append(
+        "Paste two mint addresses to compare another pair, one mint for a "
+        "deep-dive, or `top 3` for a market scan. "
+        "Research only — not financial advice."
+    )
+    lines.append("")
+    lines.append(
+        f"`agent: {AGENT_NAME} | source: dexscreener-live | "
+        f"latency: {result.get('latency_ms', 0)} ms`"
+    )
+    return "\n".join(lines)
 
 # --------------------------------------------------------------------------
 # Reply formatting (ASI:One chat card friendly)
@@ -813,6 +1003,8 @@ def format_reply(result: dict[str, Any]) -> str:
     """Structured reply with the agent name printed, per the playbook."""
     if result.get("kind") == "deep_dive":
         return format_deep_dive(result)
+    if result.get("kind") == "compare":
+        return format_compare(result)
     lines = [f"### {AGENT_NAME} — Solana token research", ""]
     if result["simulated"]:
         lines.append(
@@ -847,7 +1039,7 @@ def format_reply(result: dict[str, Any]) -> str:
 
     lines.append(
         "Reply `top 5`, `liquidity over 50k`, or `safer picks` to refine, "
-        "or paste a token mint address for a deep-dive. "
+        "paste a token mint address for a deep-dive, or two mints to compare. "
         "Research only — not financial advice."
     )
     lines.append("")
