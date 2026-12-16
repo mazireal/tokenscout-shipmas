@@ -681,6 +681,14 @@ class TestSymbolLookup(unittest.TestCase):
         }
         return copycat
 
+    def _renamed(self, pair, symbol, name):
+        pair = dict(pair)
+        pair["baseToken"] = {
+            "address": pair["baseToken"]["address"],
+            "name": name, "symbol": symbol,
+        }
+        return pair
+
     def _quiet_real_wif(self, liquidity=250_000):
         # Established dogwifhat pool on a quiet day: deep liquidity,
         # little 24h volume — volume must not bury it under a copycat.
@@ -729,12 +737,14 @@ class TestSymbolLookup(unittest.TestCase):
         self.assertIn("Winner: Bonk (BONK)", scout.format_reply(result))
 
     def test_copycat_close_liquidity_is_ambiguous(self):
-        copycat = _fixture_pair(address=MINT_B, liquidity=400_000)
-        copycat["baseToken"] = {"address": MINT_B, "name": "Bonk Clone",
-                                "symbol": "BONK"}
+        # Non-registry symbol: close copycats are listed, never guessed.
+        real = self._renamed(_fixture_pair(), "CATX", "Cat X")
+        copycat = self._renamed(
+            _fixture_pair(address=MINT_B, liquidity=400_000),
+            "CATX", "Cat X Clone")
         result = scout.run_research(
-            "BONK", search_fetcher=self._search({"BONK": [_fixture_pair(), copycat]}),
-            pair_fetcher=lambda a: [_fixture_pair()], now_ms=NOW_MS,
+            "CATX", search_fetcher=self._search({"CATX": [real, copycat]}),
+            pair_fetcher=lambda a: [real], now_ms=NOW_MS,
         )
         self.assertEqual(result["kind"], "symbol_lookup")
         self.assertFalse(result["found"])
@@ -744,24 +754,29 @@ class TestSymbolLookup(unittest.TestCase):
         self.assertIn(MINT_B, reply)
 
     def test_tiny_copycat_does_not_block_resolution(self):
-        copycat = _fixture_pair(address=MINT_B, liquidity=900)
-        copycat["baseToken"] = {"address": MINT_B, "name": "Bonk Clone",
-                                "symbol": "BONK"}
+        real = self._renamed(_fixture_pair(), "CATX", "Cat X")
+        copycat = self._renamed(
+            _fixture_pair(address=MINT_B, liquidity=900), "CATX", "Cat X Clone")
         lookup = scout.resolve_symbol(
-            "BONK", search_fetcher=self._search({"BONK": [copycat, _fixture_pair()]})
+            "CATX", search_fetcher=self._search({"CATX": [copycat, real]})
         )
         self.assertEqual(lookup["status"], "resolved")
         self.assertEqual(lookup["address"], MINT)
 
-    def test_pump_copycat_churn_volume_does_not_beat_real_wif(self):
+    def test_pump_copycat_churn_volume_does_not_beat_established(self):
+        # Search-path ranking (non-registry symbol): a 5h-old copycat
+        # churning $413k volume on $1.4k liquidity must not beat the
+        # established pool. Registry symbols skip search entirely.
+        copycat = self._renamed(self._wif_copycat(), "HATX", "Shiba Hat X")
+        real = self._renamed(self._quiet_real_wif(), "HATX", "hatx")
         search = self._search({
-            "WIF": [self._wif_copycat(), self._quiet_real_wif()],
-            "WIF solana": [self._wif_copycat()],
+            "HATX": [copycat, real],
+            "HATX solana": [copycat],
         })
-        lookup = scout.resolve_symbol("WIF", search_fetcher=search, now_ms=NOW_MS)
+        lookup = scout.resolve_symbol("HATX", search_fetcher=search, now_ms=NOW_MS)
         self.assertEqual(lookup["status"], "resolved")
-        self.assertEqual(lookup["address"], MINT_B)  # real dogwifhat
-        self.assertEqual(lookup["pool"]["name"], "dogwifhat")
+        self.assertEqual(lookup["address"], MINT_B)
+        self.assertEqual(lookup["pool"]["name"], "hatx")
 
     def test_compare_bonk_vs_wif_resolves_real_wif(self):
         search = self._search({
@@ -781,12 +796,13 @@ class TestSymbolLookup(unittest.TestCase):
 
     def test_exact_symbol_beats_liquid_non_exact_match(self):
         impostor = _fixture_pair(address=MINT, liquidity=5_000_000)
-        impostor["baseToken"] = {"address": MINT, "name": "Wif Hat Coin",
-                                 "symbol": "WIFHAT"}
+        impostor["baseToken"] = {"address": MINT, "name": "Hat X Coin",
+                                 "symbol": "HATXCOIN"}
+        real = self._renamed(
+            self._quiet_real_wif(liquidity=100_000), "HATX", "hatx")
         lookup = scout.resolve_symbol(
-            "WIF",
-            search_fetcher=self._search(
-                {"WIF": [impostor, self._quiet_real_wif(liquidity=100_000)]}),
+            "HATX",
+            search_fetcher=self._search({"HATX": [impostor, real]}),
             now_ms=NOW_MS,
         )
         self.assertEqual(lookup["status"], "resolved")
@@ -796,17 +812,18 @@ class TestSymbolLookup(unittest.TestCase):
         # Copycat has more raw liquidity but is 5h old; the established
         # pool must lead the candidate list, and closeness stays ambiguous
         # (listed for the user) instead of guessing either way.
+        copycat = self._renamed(
+            self._wif_copycat(liquidity=180_000), "HATX", "Shiba Hat X")
+        real = self._renamed(
+            self._quiet_real_wif(liquidity=100_000), "HATX", "hatx")
         lookup = scout.resolve_symbol(
-            "WIF",
-            search_fetcher=self._search({
-                "WIF": [self._wif_copycat(liquidity=180_000),
-                        self._quiet_real_wif(liquidity=100_000)],
-            }),
+            "HATX",
+            search_fetcher=self._search({"HATX": [copycat, real]}),
             now_ms=NOW_MS,
         )
         self.assertEqual(lookup["status"], "ambiguous")
         self.assertEqual(lookup["candidates"][0]["address"], MINT_B)
-        self.assertEqual(lookup["candidates"][1]["name"], "Shiba Wif Hat")
+        self.assertEqual(lookup["candidates"][1]["name"], "Shiba Hat X")
 
     def test_unknown_symbol_is_honest(self):
         result = scout.run_research(
@@ -820,7 +837,7 @@ class TestSymbolLookup(unittest.TestCase):
         def boom(query):
             raise TimeoutError("search slow")
         result = scout.run_research(
-            "BONK", search_fetcher=boom,
+            "check NOPECOIN", search_fetcher=boom,
             pair_fetcher=lambda a: [], now_ms=NOW_MS,
         )
         self.assertIn("could not search", scout.format_reply(result))
@@ -851,6 +868,84 @@ class TestSymbolLookup(unittest.TestCase):
         self.assertTrue(result["params"]["safer"])
         self.assertEqual(len(result["picks"]), 3)
 
+    def test_registry_wif_resolves_when_search_only_copycats(self):
+        # Live 2026-12-16 retest: DexScreener search for WIF returned
+        # only copycats ($0-2.2k); the real dogwifhat pool was absent.
+        # Registry symbols must not consult search at all.
+        def no_search(query):
+            raise AssertionError(f"search consulted for registry: {query}")
+        fetched = []
+        def pair_fetcher(address):
+            fetched.append(address)
+            return [_pair_b()]
+        lookup = scout.resolve_symbol(
+            "WIF", search_fetcher=no_search, pair_fetcher=pair_fetcher,
+            now_ms=NOW_MS,
+        )
+        self.assertEqual(lookup["status"], "resolved")
+        self.assertEqual(lookup["via"], "registry")
+        self.assertEqual(lookup["address"], MINT_B)  # canonical dogwifhat
+        self.assertEqual(lookup["pool"]["name"], "dogwifhat")
+        self.assertEqual(fetched, [MINT_B])
+
+    def test_registry_compare_bonk_vs_wif_search_only_copycats(self):
+        search = self._search({
+            "BONK": [self._renamed(self._wif_copycat(), "BONK", "Bonk Clone")],
+            "WIF": [self._wif_copycat()],
+            "WIF solana": [self._wif_copycat()],
+        })
+        pairs = {MINT: [_fixture_pair()], MINT_B: [_pair_b()]}
+        result = scout.run_research(
+            "compare BONK vs WIF", search_fetcher=search,
+            pair_fetcher=lambda a: pairs.get(a, []), now_ms=NOW_MS,
+        )
+        self.assertEqual(result["kind"], "compare")
+        reply = scout.format_reply(result)
+        self.assertIn("Bonk (BONK) vs dogwifhat (WIF)", reply)
+        self.assertNotIn("Shiba Wif Hat", reply)
+        self.assertNotIn("Bonk Clone", reply)
+
+    def test_registry_symbol_forms_and_contents(self):
+        for symbol in ("BONK", "WIF", "POPCAT", "MEW", "JUP", "RAY",
+                       "PYTH", "JTO", "ORCA", "SAMO", "FARTCOIN", "TRUMP",
+                       "PENGU", "AI16Z", "ELIZAOS"):
+            self.assertIn(symbol, scout.ESTABLISHED_TOKENS)
+        mints = list(scout.ESTABLISHED_TOKENS.values())
+        self.assertEqual(len(mints), len(set(mints)))
+        for mint in mints:
+            self.assertRegex(mint, r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
+        self.assertEqual(scout.ESTABLISHED_TOKENS["WIF"], MINT_B)
+        self.assertEqual(scout.ESTABLISHED_TOKENS["BONK"], MINT)
+        # $wif / lowercase forms hit the registry too.
+        lookup = scout.resolve_symbol(
+            "$wif", pair_fetcher=lambda a: [_pair_b()], now_ms=NOW_MS)
+        self.assertEqual(lookup["status"], "resolved")
+        self.assertEqual(lookup["address"], MINT_B)
+
+    def test_registry_fetch_failure_is_honest_no_search_fallback(self):
+        def no_search(query):
+            raise AssertionError("must not fall back to copycat search")
+        def boom(address):
+            raise TimeoutError("token endpoint slow")
+        result = scout.run_research(
+            "check WIF", search_fetcher=no_search, pair_fetcher=boom,
+            now_ms=NOW_MS,
+        )
+        self.assertEqual(result["kind"], "symbol_lookup")
+        reply = scout.format_reply(result)
+        self.assertIn("could not fetch live data for `WIF`", reply)
+        self.assertIn("Nothing was estimated", reply)
+
+    def test_pasted_mint_wins_over_registry_symbol(self):
+        copycat = self._wif_copycat()
+        copycat_mint = copycat["baseToken"]["address"]
+        result = scout.run_research(
+            f"check WIF {copycat_mint}",
+            pair_fetcher=lambda a: [copycat], now_ms=NOW_MS,
+        )
+        self.assertEqual(result["kind"], "deep_dive")
+        self.assertEqual(result["address"], copycat_mint)
+
     def test_hosted_symbol_lookup_matches(self):
         import importlib.util
         # Earlier hosted imports may have closed the ambient event loop.
@@ -861,7 +956,7 @@ class TestSymbolLookup(unittest.TestCase):
         spec.loader.exec_module(hosted)
         search = self._search({
             "BONK": [_fixture_pair()],
-            "WIF": [self._wif_copycat(), self._quiet_real_wif()],
+            "WIF": [self._wif_copycat()],  # real WIF absent from search
             "WIF solana": [self._wif_copycat()],
         })
         pairs = {MINT: [_fixture_pair()], MINT_B: [_pair_b()]}

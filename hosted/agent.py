@@ -16,7 +16,8 @@ not financial advice.
 
 Example prompts:
     BONK  /  check WIF  /  compare BONK vs WIF  (symbol lookup, v7 —
-    no 44-character mint address needed; close matches are listed)
+    no 44-character mint address needed; major symbols resolve via an
+    established-token registry, other close matches are listed)
     Research Solana tokens now: give me your top 3 ranked picks with
     reasons and risk flags.
     Deep-dive this token: <Solana mint address>  (one-token report:
@@ -555,7 +556,8 @@ def run_research(
     Run one research job. One Solana mint address routes to a one-token
     deep-dive, two route to a head-to-head compare (both live only, never
     sample data). A symbol/name ("BONK", "compare BONK vs WIF") resolves
-    via DexScreener search first (v7); "help" returns the menu. Otherwise
+    via the established-token registry or DexScreener search (v7);
+    "help" returns the menu. Otherwise
     tries the live DexScreener scan first; on any failure falls back to
     sample data and labels the result simulated.
     """
@@ -610,7 +612,7 @@ def run_research(
     symbol_request = parse_symbol_request(request_text)
     if symbol_request:
         symbols = symbol_request["symbols"]
-        if not live and search_fetcher is None:
+        if not live and search_fetcher is None and pair_fetcher is None:
             return _finish({
                 "kind": "symbol_lookup", "found": False,
                 "lookups": [{
@@ -625,12 +627,14 @@ def run_research(
             with ThreadPoolExecutor(max_workers=2) as executor:
                 lookups = list(executor.map(
                     lambda s: resolve_symbol(
-                        s, search_fetcher=search_fetcher, now_ms=now_ms),
+                        s, search_fetcher=search_fetcher,
+                        pair_fetcher=pair_fetcher, now_ms=now_ms),
                     symbols,
                 ))
         else:
             lookups = [resolve_symbol(
-                symbols[0], search_fetcher=search_fetcher, now_ms=now_ms)]
+                symbols[0], search_fetcher=search_fetcher,
+                pair_fetcher=pair_fetcher, now_ms=now_ms)]
         if any(lookup["status"] != "resolved" for lookup in lookups):
             return _finish({
                 "kind": "symbol_lookup", "found": False, "lookups": lookups,
@@ -1148,42 +1152,63 @@ def fetch_search_pairs(query: str, timeout: float = LIVE_TIMEOUT_SECONDS) -> lis
     return []
 
 
+# Established-token registry: major Solana symbols -> canonical mint.
+# DexScreener *search* cannot be trusted for these: live 2026-12-16,
+# searching "WIF" (and "WIF solana") returned only copycats ($0-2.2k
+# liquidity) and never the real dogwifhat pool ($2.98M), so search-based
+# resolution could only list copycats. For registry symbols we skip
+# search, fetch the canonical mint's pairs directly from the token
+# endpoint, and resolve to it. Every mint below was verified live
+# against api.dexscreener.com on 2026-12-16 (base-token symbol/name,
+# deep liquidity, old pool) before hardcoding. A pasted mint address
+# still wins over the registry (run_research routes addresses first),
+# and non-registry symbols keep the search + copycat-list behaviour.
+ESTABLISHED_TOKENS: dict[str, str] = {
+    "BONK": "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+    "WIF": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+    "POPCAT": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+    "MEW": "MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5",
+    "JUP": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+    "RAY": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
+    "PYTH": "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3",
+    "JTO": "jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL",
+    "ORCA": "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE",
+    "SAMO": "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU",
+    "FARTCOIN": "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump",
+    "TRUMP": "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN",
+    "PENGU": "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv",
+    "AI16Z": "HeLp6NuQkmYB4pYWo2zYs22mESHXPQYzXbB8n4V98jwC",
+    "ELIZAOS": "DuMbhu7mvQvqQHGcnikDgb4XegXJRyhUBfdU22uELiZA",
+}
+
+
 def resolve_symbol(
     query: str,
     *,
     search_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
+    pair_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
     now_ms: Optional[int] = None,
 ) -> dict[str, Any]:
     """
-    Resolve a symbol/name to one Solana mint via DexScreener search.
+    Resolve a symbol/name to one Solana mint.
 
-    Exact symbol matches beat name matches; within a tier, liquidity
-    ranks first — never FDV or 24h volume. A fresh copycat can churn
-    huge volume on a $1.4k pool (live 2026-12-16: 5h-old pump.fun
-    "Shiba Wif Hat" beat real dogwifhat on depth+activity), so volume
-    is only a final tie-breaker and young pools are age-discounted:
-    an established pool leads unless a newcomer's liquidity is
+    Registry symbols (ESTABLISHED_TOKENS) resolve straight to their
+    canonical mint: its pairs are fetched from the DexScreener token
+    endpoint, never via search, because search omits the real pool for
+    some majors (WIF, live 2026-12-16) and returns only copycats.
+
+    Other symbols resolve via DexScreener search. Exact symbol matches
+    beat name matches; within a tier, liquidity ranks first — never FDV
+    or 24h volume. A fresh copycat can churn huge volume on a $1.4k
+    pool (live 2026-12-16: 5h-old pump.fun "Shiba Wif Hat"), so volume
+    is only a final tie-breaker and young pools are age-discounted: an
+    established pool leads unless a newcomer's liquidity is
     overwhelming. If a second distinct token is close, the result is
     ambiguous and lists the top matches instead of guessing — copycat
-    tokens share symbols. Two searches are merged: plain symbol
-    search alone returns junk for some symbols (e.g. WIF), while
-    "<symbol> solana" surfaces the real pair.
+    tokens share symbols. Two searches are merged: plain symbol search
+    alone returns junk for some symbols, while "<symbol> solana"
+    surfaces other pairs.
     """
-    from concurrent.futures import ThreadPoolExecutor
-
-    fetch = search_fetcher or fetch_search_pairs
-    try:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            payloads = list(executor.map(fetch, (query, f"{query} solana")))
-    except Exception as exc:
-        return {"query": query, "status": "error",
-                "error": f"{type(exc).__name__}: {exc}", "candidates": []}
-    pools = [
-        p for payload in payloads
-        for p in (_normalize_dexscreener_pair(x) for x in payload or [])
-        if p and p["address"]
-    ]
-
     now = now_ms if now_ms is not None else int(time.time() * 1000)
 
     def _age_hours(p: dict[str, Any]) -> float:
@@ -1214,6 +1239,43 @@ def resolve_symbol(
             _age_hours(p),
             float(p["volume24_usd"]),  # tie-breaker only, never a driver
         )
+
+    registry_mint = ESTABLISHED_TOKENS.get(query.strip().strip("$").upper())
+    if registry_mint:
+        try:
+            raw_pairs = (pair_fetcher or fetch_token_pairs)(registry_mint)
+        except Exception as exc:
+            return {"query": query, "status": "error", "via": "registry",
+                    "error": f"{type(exc).__name__}: {exc}", "candidates": []}
+        pools = [
+            p for p in (_normalize_dexscreener_pair(x) for x in raw_pairs or [])
+            if p and p["address"] == registry_mint
+        ]
+        if not pools:
+            return {"query": query, "status": "error", "via": "registry",
+                    "error": "DexScreener returned no Solana pair with the "
+                             f"canonical {query.strip().strip('$').upper()} "
+                             f"mint `{registry_mint}` as base token",
+                    "candidates": []}
+        leader = max(pools, key=_rank_key)
+        return {"query": query, "status": "resolved", "error": None,
+                "via": "registry", "address": registry_mint,
+                "pool": leader, "candidates": [leader]}
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    fetch = search_fetcher or fetch_search_pairs
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            payloads = list(executor.map(fetch, (query, f"{query} solana")))
+    except Exception as exc:
+        return {"query": query, "status": "error",
+                "error": f"{type(exc).__name__}: {exc}", "candidates": []}
+    pools = [
+        p for payload in payloads
+        for p in (_normalize_dexscreener_pair(x) for x in payload or [])
+        if p and p["address"]
+    ]
 
     # One candidate per mint: its deepest established pool.
     best: dict[str, dict[str, Any]] = {}
@@ -1261,8 +1323,9 @@ def format_symbol_lookup(result: dict[str, Any]) -> str:
     for lookup in result["lookups"]:
         query = lookup["query"]
         if lookup["status"] == "error":
+            verb = "fetch" if lookup.get("via") == "registry" else "search"
             lines.append(
-                f"I could not search live data for `{query}` "
+                f"I could not {verb} live data for `{query}` "
                 f"({lookup['error']}). Nothing was estimated or filled in."
             )
         elif lookup["status"] == "not_found":
