@@ -626,11 +626,13 @@ def run_research(
 
             with ThreadPoolExecutor(max_workers=2) as executor:
                 lookups = list(executor.map(
-                    lambda s: resolve_symbol(s, search_fetcher=search_fetcher),
+                    lambda s: resolve_symbol(
+                        s, search_fetcher=search_fetcher, now_ms=now_ms),
                     symbols,
                 ))
         else:
-            lookups = [resolve_symbol(symbols[0], search_fetcher=search_fetcher)]
+            lookups = [resolve_symbol(
+                symbols[0], search_fetcher=search_fetcher, now_ms=now_ms)]
         if any(lookup["status"] != "resolved" for lookup in lookups):
             return _finish({
                 "kind": "symbol_lookup", "found": False, "lookups": lookups,
@@ -1152,15 +1154,20 @@ def resolve_symbol(
     query: str,
     *,
     search_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
+    now_ms: Optional[int] = None,
 ) -> dict[str, Any]:
     """
     Resolve a symbol/name to one Solana mint via DexScreener search.
 
-    Exact symbol matches beat name matches; within a tier the best
-    depth+activity pool wins (a deep but dead pool must not shadow the
-    actually traded token). If a second distinct token is close, the
-    result is ambiguous and lists the top matches instead of guessing —
-    copycat tokens share symbols. Two searches are merged: plain symbol
+    Exact symbol matches beat name matches; within a tier, liquidity
+    ranks first — never FDV or 24h volume. A fresh copycat can churn
+    huge volume on a $1.4k pool (live 2026-12-16: 5h-old pump.fun
+    "Shiba Wif Hat" beat real dogwifhat on depth+activity), so volume
+    is only a final tie-breaker and young pools are age-discounted:
+    an established pool leads unless a newcomer's liquidity is
+    overwhelming. If a second distinct token is close, the result is
+    ambiguous and lists the top matches instead of guessing — copycat
+    tokens share symbols. Two searches are merged: plain symbol
     search alone returns junk for some symbols (e.g. WIF), while
     "<symbol> solana" surfaces the real pair.
     """
@@ -1179,14 +1186,42 @@ def resolve_symbol(
         if p and p["address"]
     ]
 
-    def _depth_activity(p: dict[str, Any]) -> float:
-        return _log10(p["liquidity_usd"]) + _log10(p["volume24_usd"] + 1)
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
 
-    # One candidate per mint: its best depth+activity pool.
+    def _age_hours(p: dict[str, Any]) -> float:
+        created = int(p.get("pair_created_ms") or 0)
+        if not created:
+            return 0.0
+        return max(0.0, (now - created) / 3_600_000)
+
+    def _established_liquidity(p: dict[str, Any]) -> float:
+        """Liquidity discounted for pool youth; FDV/volume never rank."""
+        age = _age_hours(p)
+        if not int(p.get("pair_created_ms") or 0):
+            factor = 0.5  # unknown age: neither trusted nor dismissed
+        elif age >= 720:  # 30d+
+            factor = 1.0
+        elif age >= 168:  # 7d+
+            factor = 0.75
+        elif age >= 24:
+            factor = 0.5
+        else:  # brand-new pool: copycat territory
+            factor = 0.25
+        return float(p["liquidity_usd"]) * factor
+
+    def _rank_key(p: dict[str, Any]) -> tuple[float, float, float, float]:
+        return (
+            _established_liquidity(p),
+            float(p["liquidity_usd"]),
+            _age_hours(p),
+            float(p["volume24_usd"]),  # tie-breaker only, never a driver
+        )
+
+    # One candidate per mint: its deepest established pool.
     best: dict[str, dict[str, Any]] = {}
     for pool in pools:
         if pool["address"] not in best or (
-            _depth_activity(pool) > _depth_activity(best[pool["address"]])
+            _rank_key(pool) > _rank_key(best[pool["address"]])
         ):
             best[pool["address"]] = pool
     candidates = list(best.values())
@@ -1196,16 +1231,19 @@ def resolve_symbol(
     ]
     exact_name = [p for p in candidates if p["name"].lower() == q]
     tier = exact_symbol or exact_name or candidates
-    tier.sort(key=_depth_activity, reverse=True)
+    tier.sort(key=_rank_key, reverse=True)
     if not tier:
         return {"query": query, "status": "not_found", "error": None,
                 "candidates": []}
     leader = tier[0]
+    leader_depth = _established_liquidity(leader)
     close = [
         p for p in tier[1:]
-        if _depth_activity(leader) - _depth_activity(p) < 0.6
-        and p["liquidity_usd"] >= 10_000
+        if p["liquidity_usd"] >= 1_000
+        and leader_depth < 4 * _established_liquidity(p)
     ]
+    if leader_depth <= 0 and len(tier) > 1:
+        close = tier[1:]  # no liquidity signal at all: do not guess
     if close:
         return {"query": query, "status": "ambiguous", "error": None,
                 "candidates": tier[:5]}

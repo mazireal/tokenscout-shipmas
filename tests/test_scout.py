@@ -666,6 +666,29 @@ class TestSymbolLookup(unittest.TestCase):
     def _search(self, pairs_by_query):
         return lambda q: pairs_by_query.get(q, [])
 
+    def _wif_copycat(self, liquidity=1_400):
+        # Live 2026-12-16 regression: 5h-old pump.fun "Shiba Wif Hat"
+        # (symbol Wif, FDV $1.2k) outranked real dogwifhat on churn volume.
+        copycat = _fixture_pair(
+            address="5TVRw5ggxHd8asB7zJrab2MpPzANe1HUSDCwanS1pump",
+            liquidity=liquidity, dexId="pumpfun",
+            volume={"h24": 413_400}, fdv=1_200, marketCap=1_200,
+            pairCreatedAt=NOW_MS - 5 * 3_600_000,
+        )
+        copycat["baseToken"] = {
+            "address": "5TVRw5ggxHd8asB7zJrab2MpPzANe1HUSDCwanS1pump",
+            "name": "Shiba Wif Hat", "symbol": "Wif",
+        }
+        return copycat
+
+    def _quiet_real_wif(self, liquidity=250_000):
+        # Established dogwifhat pool on a quiet day: deep liquidity,
+        # little 24h volume — volume must not bury it under a copycat.
+        real = _pair_b()
+        real["liquidity"] = {"usd": liquidity}
+        real["volume"] = {"h24": 1_800}
+        return real
+
     def test_parse_symbol_forms(self):
         self.assertEqual(scout.parse_symbol_request("BONK"),
                          {"action": "check", "symbols": ["BONK"]})
@@ -730,6 +753,61 @@ class TestSymbolLookup(unittest.TestCase):
         self.assertEqual(lookup["status"], "resolved")
         self.assertEqual(lookup["address"], MINT)
 
+    def test_pump_copycat_churn_volume_does_not_beat_real_wif(self):
+        search = self._search({
+            "WIF": [self._wif_copycat(), self._quiet_real_wif()],
+            "WIF solana": [self._wif_copycat()],
+        })
+        lookup = scout.resolve_symbol("WIF", search_fetcher=search, now_ms=NOW_MS)
+        self.assertEqual(lookup["status"], "resolved")
+        self.assertEqual(lookup["address"], MINT_B)  # real dogwifhat
+        self.assertEqual(lookup["pool"]["name"], "dogwifhat")
+
+    def test_compare_bonk_vs_wif_resolves_real_wif(self):
+        search = self._search({
+            "BONK": [_fixture_pair()],
+            "WIF": [self._wif_copycat(), self._quiet_real_wif()],
+            "WIF solana": [self._wif_copycat()],
+        })
+        pairs = {MINT: [_fixture_pair()], MINT_B: [_pair_b()]}
+        result = scout.run_research(
+            "compare BONK vs WIF", search_fetcher=search,
+            pair_fetcher=lambda a: pairs.get(a, []), now_ms=NOW_MS,
+        )
+        self.assertEqual(result["kind"], "compare")
+        reply = scout.format_reply(result)
+        self.assertIn("dogwifhat (WIF)", reply)
+        self.assertNotIn("Shiba Wif Hat", reply)
+
+    def test_exact_symbol_beats_liquid_non_exact_match(self):
+        impostor = _fixture_pair(address=MINT, liquidity=5_000_000)
+        impostor["baseToken"] = {"address": MINT, "name": "Wif Hat Coin",
+                                 "symbol": "WIFHAT"}
+        lookup = scout.resolve_symbol(
+            "WIF",
+            search_fetcher=self._search(
+                {"WIF": [impostor, self._quiet_real_wif(liquidity=100_000)]}),
+            now_ms=NOW_MS,
+        )
+        self.assertEqual(lookup["status"], "resolved")
+        self.assertEqual(lookup["address"], MINT_B)
+
+    def test_young_copycat_liquidity_does_not_shadow_established(self):
+        # Copycat has more raw liquidity but is 5h old; the established
+        # pool must lead the candidate list, and closeness stays ambiguous
+        # (listed for the user) instead of guessing either way.
+        lookup = scout.resolve_symbol(
+            "WIF",
+            search_fetcher=self._search({
+                "WIF": [self._wif_copycat(liquidity=180_000),
+                        self._quiet_real_wif(liquidity=100_000)],
+            }),
+            now_ms=NOW_MS,
+        )
+        self.assertEqual(lookup["status"], "ambiguous")
+        self.assertEqual(lookup["candidates"][0]["address"], MINT_B)
+        self.assertEqual(lookup["candidates"][1]["name"], "Shiba Wif Hat")
+
     def test_unknown_symbol_is_honest(self):
         result = scout.run_research(
             "check NOPECOIN", search_fetcher=self._search({}),
@@ -781,14 +859,21 @@ class TestSymbolLookup(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("hosted_agent_v7", path)
         hosted = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(hosted)
-        search = self._search({"BONK": [_fixture_pair()], "WIF": [_pair_b()]})
+        search = self._search({
+            "BONK": [_fixture_pair()],
+            "WIF": [self._wif_copycat(), self._quiet_real_wif()],
+            "WIF solana": [self._wif_copycat()],
+        })
         pairs = {MINT: [_fixture_pair()], MINT_B: [_pair_b()]}
         result = hosted.run_research(
             "compare BONK vs WIF", search_fetcher=search,
             pair_fetcher=lambda a: pairs.get(a, []), now_ms=NOW_MS,
         )
         self.assertEqual(result["kind"], "compare")
-        self.assertIn("Winner: Bonk (BONK)", hosted.format_reply(result))
+        reply = hosted.format_reply(result)
+        self.assertIn("Winner: Bonk (BONK)", reply)
+        self.assertIn("dogwifhat (WIF)", reply)
+        self.assertNotIn("Shiba Wif Hat", reply)
         self.assertIn("سلام", hosted.format_reply(
             hosted.run_research("سلام", live=False)))
 
