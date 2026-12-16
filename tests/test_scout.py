@@ -660,5 +660,138 @@ class TestCompare(unittest.TestCase):
         self.assertIn("Winner: Bonk (BONK)", hosted.format_reply(result))
 
 
+class TestSymbolLookup(unittest.TestCase):
+    """v7: symbol/name lookup, natural commands, help menu, Persian."""
+
+    def _search(self, pairs_by_query):
+        return lambda q: pairs_by_query.get(q, [])
+
+    def test_parse_symbol_forms(self):
+        self.assertEqual(scout.parse_symbol_request("BONK"),
+                         {"action": "check", "symbols": ["BONK"]})
+        self.assertEqual(scout.parse_symbol_request("check WIF")["symbols"], ["WIF"])
+        self.assertEqual(scout.parse_symbol_request("bonk price")["symbols"], ["bonk"])
+        self.assertEqual(
+            scout.parse_symbol_request("compare BONK vs WIF"),
+            {"action": "compare", "symbols": ["BONK", "WIF"]},
+        )
+        self.assertEqual(
+            scout.parse_symbol_request("مقایسه BONK و WIF")["symbols"],
+            ["BONK", "WIF"],
+        )
+        # Scan phrasing must not be hijacked as a symbol.
+        self.assertIsNone(scout.parse_symbol_request("top 3"))
+        self.assertIsNone(scout.parse_symbol_request(scout.EXAMPLE_PROMPT))
+        self.assertIsNone(scout.parse_symbol_request("safest new tokens"))
+
+    def test_bare_symbol_resolves_to_deep_dive(self):
+        search = self._search({"BONK": [_fixture_pair()]})
+        result = scout.run_research(
+            "BONK", search_fetcher=search,
+            pair_fetcher=lambda a: [_fixture_pair()], now_ms=NOW_MS,
+        )
+        self.assertEqual(result["kind"], "deep_dive")
+        self.assertTrue(result["found"])
+        self.assertEqual(result["resolved_from"], ["BONK"])
+        self.assertIn("Verdict: calm candidate", scout.format_reply(result))
+
+    def test_symbol_compare_routes_to_compare(self):
+        search = self._search({"BONK": [_fixture_pair()], "WIF": [_pair_b()]})
+        pairs = {MINT: [_fixture_pair()], MINT_B: [_pair_b()]}
+        result = scout.run_research(
+            "compare BONK vs WIF", search_fetcher=search,
+            pair_fetcher=lambda a: pairs.get(a, []), now_ms=NOW_MS,
+        )
+        self.assertEqual(result["kind"], "compare")
+        self.assertIn("Winner: Bonk (BONK)", scout.format_reply(result))
+
+    def test_copycat_close_liquidity_is_ambiguous(self):
+        copycat = _fixture_pair(address=MINT_B, liquidity=400_000)
+        copycat["baseToken"] = {"address": MINT_B, "name": "Bonk Clone",
+                                "symbol": "BONK"}
+        result = scout.run_research(
+            "BONK", search_fetcher=self._search({"BONK": [_fixture_pair(), copycat]}),
+            pair_fetcher=lambda a: [_fixture_pair()], now_ms=NOW_MS,
+        )
+        self.assertEqual(result["kind"], "symbol_lookup")
+        self.assertFalse(result["found"])
+        reply = scout.format_reply(result)
+        self.assertIn("which one did you mean", reply)
+        self.assertIn(MINT, reply)
+        self.assertIn(MINT_B, reply)
+
+    def test_tiny_copycat_does_not_block_resolution(self):
+        copycat = _fixture_pair(address=MINT_B, liquidity=900)
+        copycat["baseToken"] = {"address": MINT_B, "name": "Bonk Clone",
+                                "symbol": "BONK"}
+        lookup = scout.resolve_symbol(
+            "BONK", search_fetcher=self._search({"BONK": [copycat, _fixture_pair()]})
+        )
+        self.assertEqual(lookup["status"], "resolved")
+        self.assertEqual(lookup["address"], MINT)
+
+    def test_unknown_symbol_is_honest(self):
+        result = scout.run_research(
+            "check NOPECOIN", search_fetcher=self._search({}),
+            pair_fetcher=lambda a: [], now_ms=NOW_MS,
+        )
+        self.assertEqual(result["kind"], "symbol_lookup")
+        self.assertIn("no Solana token matching", scout.format_reply(result))
+
+    def test_search_failure_is_honest(self):
+        def boom(query):
+            raise TimeoutError("search slow")
+        result = scout.run_research(
+            "BONK", search_fetcher=boom,
+            pair_fetcher=lambda a: [], now_ms=NOW_MS,
+        )
+        self.assertIn("could not search", scout.format_reply(result))
+        self.assertIn("Nothing was estimated", scout.format_reply(result))
+
+    def test_help_menu_english_and_persian(self):
+        en = scout.format_reply(scout.run_research("what can you do", live=False))
+        self.assertIn("compare BONK vs WIF", en)
+        self.assertIn("top 3", en)
+        fa_result = scout.run_research("سلام", live=False)
+        self.assertEqual(fa_result["kind"], "help")
+        self.assertEqual(fa_result["lang"], "fa")
+        self.assertIn("سلام", scout.format_reply(fa_result))
+
+    def test_persian_message_gets_persian_header(self):
+        search = self._search({"BONK": [_fixture_pair()]})
+        result = scout.run_research(
+            "بررسی BONK", search_fetcher=search,
+            pair_fetcher=lambda a: [_fixture_pair()], now_ms=NOW_MS,
+        )
+        self.assertEqual(result["lang"], "fa")
+        reply = scout.format_reply(result)
+        self.assertIn("نتیجه‌ی بررسی", reply)
+        self.assertIn("Bonk (BONK)", reply)  # data body unchanged
+
+    def test_safest_new_tokens_is_safer_scan(self):
+        result = scout.run_research("safest new tokens", live=False, now_ms=NOW_MS)
+        self.assertTrue(result["params"]["safer"])
+        self.assertEqual(len(result["picks"]), 3)
+
+    def test_hosted_symbol_lookup_matches(self):
+        import importlib.util
+        # Earlier hosted imports may have closed the ambient event loop.
+        asyncio.set_event_loop(asyncio.new_event_loop())
+        path = os.path.join(os.path.dirname(__file__), "..", "hosted", "agent.py")
+        spec = importlib.util.spec_from_file_location("hosted_agent_v7", path)
+        hosted = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hosted)
+        search = self._search({"BONK": [_fixture_pair()], "WIF": [_pair_b()]})
+        pairs = {MINT: [_fixture_pair()], MINT_B: [_pair_b()]}
+        result = hosted.run_research(
+            "compare BONK vs WIF", search_fetcher=search,
+            pair_fetcher=lambda a: pairs.get(a, []), now_ms=NOW_MS,
+        )
+        self.assertEqual(result["kind"], "compare")
+        self.assertIn("Winner: Bonk (BONK)", hosted.format_reply(result))
+        self.assertIn("سلام", hosted.format_reply(
+            hosted.run_research("سلام", live=False)))
+
+
 if __name__ == "__main__":
     unittest.main()

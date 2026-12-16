@@ -15,10 +15,13 @@ bundled sample data and labels the result simulated. Research only —
 not financial advice.
 
 Example prompts:
+    BONK  /  check WIF  /  compare BONK vs WIF  (symbol lookup, v7 —
+    no 44-character mint address needed; close matches are listed)
     Research Solana tokens now: give me your top 3 ranked picks with
     reasons and risk flags.
     Deep-dive this token: <Solana mint address>  (one-token report:
     price, liquidity, FDV, score, risk flags, verdict)
+    help  (menu; Persian messages get a Persian header/menu)
 
 Hosted conventions: Agent() with no seed/mailbox/port (Agentverse manages
 identity and hosting), AgentChatProtocol with immediate acknowledgement,
@@ -545,16 +548,19 @@ def run_research(
     live: bool = True,
     fetcher: Optional[Callable[[], list[dict[str, Any]]]] = None,
     pair_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
+    search_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
     now_ms: Optional[int] = None,
 ) -> dict[str, Any]:
     """
     Run one research job. One Solana mint address routes to a one-token
     deep-dive, two route to a head-to-head compare (both live only, never
-    sample data). Otherwise tries the
-    live DexScreener scan first; on any failure falls back to sample data
-    and labels the result simulated.
+    sample data). A symbol/name ("BONK", "compare BONK vs WIF") resolves
+    via DexScreener search first (v7); "help" returns the menu. Otherwise
+    tries the live DexScreener scan first; on any failure falls back to
+    sample data and labels the result simulated.
     """
     started = time.perf_counter()
+    lang = detect_language(request_text)
     addresses = extract_mint_addresses(request_text)
     if addresses:
         if live or pair_fetcher is not None:
@@ -582,11 +588,71 @@ def run_research(
             }
         result["agent"] = AGENT_NAME
         result["request"] = request_text
+        result["lang"] = lang
         result["source"] = "dexscreener-live"
         result["simulated"] = False
         result["extra_addresses"] = max(0, len(addresses) - (2 if len(addresses) >= 2 else 1))
         result["latency_ms"] = int((time.perf_counter() - started) * 1000)
         return result
+
+    def _finish(result: dict[str, Any]) -> dict[str, Any]:
+        result["agent"] = AGENT_NAME
+        result["request"] = request_text
+        result["lang"] = lang
+        result.setdefault("source", "dexscreener-live")
+        result.setdefault("simulated", False)
+        result["latency_ms"] = int((time.perf_counter() - started) * 1000)
+        return result
+
+    if is_help_request(request_text):
+        return _finish({"kind": "help", "source": "menu"})
+
+    symbol_request = parse_symbol_request(request_text)
+    if symbol_request:
+        symbols = symbol_request["symbols"]
+        if not live and search_fetcher is None:
+            return _finish({
+                "kind": "symbol_lookup", "found": False,
+                "lookups": [{
+                    "query": s, "status": "error",
+                    "error": "live data is disabled for this run",
+                    "candidates": [],
+                } for s in symbols],
+            })
+        if len(symbols) == 2:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                lookups = list(executor.map(
+                    lambda s: resolve_symbol(s, search_fetcher=search_fetcher),
+                    symbols,
+                ))
+        else:
+            lookups = [resolve_symbol(symbols[0], search_fetcher=search_fetcher)]
+        if any(lookup["status"] != "resolved" for lookup in lookups):
+            return _finish({
+                "kind": "symbol_lookup", "found": False, "lookups": lookups,
+            })
+        resolved = [lookup["address"] for lookup in lookups]
+        if symbol_request["action"] == "compare":
+            result = compare_tokens(
+                resolved[0], resolved[1],
+                pair_fetcher=pair_fetcher, now_ms=now_ms,
+            )
+            result["extra_addresses"] = 0
+        else:
+            result = deep_dive(resolved[0], pair_fetcher=pair_fetcher, now_ms=now_ms)
+            result["extra_addresses"] = 0
+        result["resolved_from"] = symbols
+        return _finish(result)
+
+    # "safest new tokens" and friends: calmer scan, top 3 by default.
+    lower = (request_text or "").lower()
+    if any(p in lower for p in ("safest", "امن‌ترین", "امن ترین")) or (
+        "new token" in lower and "safe" in lower
+    ):
+        request_text = "top 3, safer picks"
+
     params = parse_request(request_text)
     now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
 
@@ -618,6 +684,7 @@ def run_research(
     return {
         "agent": AGENT_NAME,
         "request": request_text,
+        "lang": lang,
         "params": params,
         "source": source,
         "simulated": simulated,
@@ -855,8 +922,13 @@ def compare_tokens(
     now_ms: Optional[int] = None,
 ) -> dict[str, Any]:
     """Head-to-head report on two mints. Honest failure if either is unknown."""
-    left = deep_dive(address_a, pair_fetcher=pair_fetcher, now_ms=now_ms)
-    right = deep_dive(address_b, pair_fetcher=pair_fetcher, now_ms=now_ms)
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        left, right = executor.map(
+            lambda a: deep_dive(a, pair_fetcher=pair_fetcher, now_ms=now_ms),
+            (address_a, address_b),
+        )
     result: dict[str, Any] = {
         "kind": "compare",
         "addresses": [address_a, address_b],
@@ -975,6 +1047,274 @@ def format_compare(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 # --------------------------------------------------------------------------
+# Talk like a human (v7): symbol/name lookup, natural commands, help menu,
+# Persian header. The tricky step for new users was needing a 44-char mint
+# address; now "BONK", "check WIF" or "compare BONK vs WIF" just works.
+# Resolution is live-only and honest: close matches are listed, not guessed.
+# --------------------------------------------------------------------------
+
+_PERSIAN_RE = re.compile(r"[؀-ۿ]")
+
+
+def detect_language(text: str) -> str:
+    """'fa' when the message contains Persian/Arabic script, else 'en'."""
+    return "fa" if _PERSIAN_RE.search(text or "") else "en"
+
+
+# Words that belong to scan/help phrasing, never to a token symbol.
+_NON_SYMBOL_WORDS = {
+    "top", "safer", "safest", "safe", "new", "token", "tokens", "research",
+    "solana", "pick", "picks", "liquidity", "help", "menu", "check",
+    "price", "compare", "vs", "versus", "the", "a", "an", "me", "give",
+    "show", "what", "can", "you", "do", "hi", "hello", "hey", "salam",
+    "please", "now", "best", "good", "analyze", "analyse", "lookup",
+    "look", "up", "how", "is", "about", "for", "of", "on", "in", "and",
+    "risk", "low", "over", "above", "under", "with", "reasons", "flags",
+    "ranked", "scan", "market", "today", "trending", "hot",
+}
+
+_SYMBOL_TOKEN_RE = re.compile(r"\$?([A-Za-z][A-Za-z0-9]{1,14})\b")
+
+
+def _clean_symbol(word: str) -> Optional[str]:
+    symbol = word.strip().strip("$").strip()
+    if len(symbol) < 2 or symbol.lower() in _NON_SYMBOL_WORDS:
+        return None
+    return symbol
+
+
+def parse_symbol_request(text: str) -> Optional[dict[str, Any]]:
+    """
+    Natural-language symbol intent, or None for scan/help phrasing.
+
+    Returns {"action": "compare", "symbols": [a, b]} or
+    {"action": "check", "symbols": [a]}.
+    """
+    raw = (text or "").strip()
+    lower = raw.lower()
+
+    # Compare: "compare BONK vs WIF", "BONK vs WIF", Persian "مقایسه BONK و WIF".
+    m = re.search(
+        r"(?:compare\s+)?\$?([A-Za-z][A-Za-z0-9]{1,14})\s+(?:vs\.?|versus|و)\s+"
+        r"\$?([A-Za-z][A-Za-z0-9]{1,14})",
+        raw,
+    )
+    if m and ("compare" in lower or " vs" in lower or "versus" in lower
+              or "مقایسه" in raw):
+        a, b = _clean_symbol(m.group(1)), _clean_symbol(m.group(2))
+        if a and b:
+            return {"action": "compare", "symbols": [a, b]}
+
+    # Check: "check WIF", "bonk price", "price of BONK", "بررسی BONK".
+    m = re.search(
+        r"(?:check|analyze|analyse|lookup|look\s+up|price\s+of|بررسی|قیمت)\s+"
+        r"\$?([A-Za-z][A-Za-z0-9]{1,14})",
+        raw, re.IGNORECASE,
+    ) or re.search(r"\$?([A-Za-z][A-Za-z0-9]{1,14})\s+price\b", raw, re.IGNORECASE)
+    if m:
+        symbol = _clean_symbol(m.group(1))
+        if symbol:
+            return {"action": "check", "symbols": [symbol]}
+
+    # Bare symbol/name: "BONK", "$WIF", "popcat" — one word, nothing else.
+    words = raw.strip("?.! ").split()
+    if len(words) == 1:
+        symbol = _clean_symbol(words[0])
+        if symbol:
+            return {"action": "check", "symbols": [symbol]}
+    return None
+
+
+def is_help_request(text: str) -> bool:
+    lower = (text or "").strip().lower().strip("?.! ")
+    if lower in {"help", "menu", "hi", "hello", "hey", "salam", "start",
+                 "سلام", "راهنما", "کمک", "منو"}:
+        return True
+    return any(phrase in lower for phrase in (
+        "what can you do", "what do you do", "how do i use", "how to use",
+        "چه کاری می‌توانی", "چه کار می‌کنی", "چطور کار می‌کنی",
+    ))
+
+
+def fetch_search_pairs(query: str, timeout: float = LIVE_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
+    """Raw DexScreener search pairs for a symbol/name query. Raises on failure."""
+    payload = _dex_get_json(
+        DEXSCREENER_SEARCH_URL.format(query=urllib.request.quote(query)), timeout
+    )
+    if isinstance(payload, dict):
+        return payload.get("pairs") or []
+    return []
+
+
+def resolve_symbol(
+    query: str,
+    *,
+    search_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
+) -> dict[str, Any]:
+    """
+    Resolve a symbol/name to one Solana mint via DexScreener search.
+
+    Exact symbol matches beat name matches; within a tier the best
+    depth+activity pool wins (a deep but dead pool must not shadow the
+    actually traded token). If a second distinct token is close, the
+    result is ambiguous and lists the top matches instead of guessing —
+    copycat tokens share symbols. Two searches are merged: plain symbol
+    search alone returns junk for some symbols (e.g. WIF), while
+    "<symbol> solana" surfaces the real pair.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    fetch = search_fetcher or fetch_search_pairs
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            payloads = list(executor.map(fetch, (query, f"{query} solana")))
+    except Exception as exc:
+        return {"query": query, "status": "error",
+                "error": f"{type(exc).__name__}: {exc}", "candidates": []}
+    pools = [
+        p for payload in payloads
+        for p in (_normalize_dexscreener_pair(x) for x in payload or [])
+        if p and p["address"]
+    ]
+
+    def _depth_activity(p: dict[str, Any]) -> float:
+        return _log10(p["liquidity_usd"]) + _log10(p["volume24_usd"] + 1)
+
+    # One candidate per mint: its best depth+activity pool.
+    best: dict[str, dict[str, Any]] = {}
+    for pool in pools:
+        if pool["address"] not in best or (
+            _depth_activity(pool) > _depth_activity(best[pool["address"]])
+        ):
+            best[pool["address"]] = pool
+    candidates = list(best.values())
+    q = query.strip().strip("$").lower()
+    exact_symbol = [
+        p for p in candidates if p["symbol"].strip().strip("$").lower() == q
+    ]
+    exact_name = [p for p in candidates if p["name"].lower() == q]
+    tier = exact_symbol or exact_name or candidates
+    tier.sort(key=_depth_activity, reverse=True)
+    if not tier:
+        return {"query": query, "status": "not_found", "error": None,
+                "candidates": []}
+    leader = tier[0]
+    close = [
+        p for p in tier[1:]
+        if _depth_activity(leader) - _depth_activity(p) < 0.6
+        and p["liquidity_usd"] >= 10_000
+    ]
+    if close:
+        return {"query": query, "status": "ambiguous", "error": None,
+                "candidates": tier[:5]}
+    return {"query": query, "status": "resolved", "error": None,
+            "address": leader["address"], "pool": leader,
+            "candidates": tier[:5]}
+
+
+def _short_mint(address: str) -> str:
+    return f"{address[:6]}…{address[-4:]}" if len(address) > 12 else address
+
+
+def format_symbol_lookup(result: dict[str, Any]) -> str:
+    """Honest not-found / ambiguous / error reply for a symbol lookup."""
+    lang = result.get("lang", "en")
+    lines = [f"### {AGENT_NAME} — symbol lookup", ""]
+    for lookup in result["lookups"]:
+        query = lookup["query"]
+        if lookup["status"] == "error":
+            lines.append(
+                f"I could not search live data for `{query}` "
+                f"({lookup['error']}). Nothing was estimated or filled in."
+            )
+        elif lookup["status"] == "not_found":
+            lines.append(
+                f"DexScreener search found no Solana token matching `{query}`. "
+                "Check the spelling, or paste the mint address instead."
+            )
+        elif lookup["status"] == "ambiguous":
+            if lang == "fa":
+                lines.append(
+                    f"چند توکن با نام یا نماد `{query}` پیدا شد؛ کدام را می‌خواهی؟ "
+                    "آدرس کامل (mint) یکی را بفرست:"
+                )
+            else:
+                lines.append(
+                    f"Several Solana tokens match `{query}` — which one did "
+                    "you mean? Paste the full mint address of your pick:"
+                )
+            lines.append("")
+            lines.append("| Symbol | Name | Liquidity | Mint |")
+            lines.append("|---|---|---|---|")
+            for cand in lookup["candidates"]:
+                lines.append(
+                    f"| {cand['symbol']} | {cand['name']} | "
+                    f"{fmt_usd(cand['liquidity_usd'])} | `{cand['address']}` |"
+                )
+            lines.append("")
+            lines.append(
+                "Copycat tokens reuse popular symbols; the deepest-liquidity "
+                "row is usually the original, but I will not guess for you."
+            )
+    lines.append("")
+    lines.append(
+        "Try `BONK`, `check WIF`, `compare BONK vs WIF`, or `top 3`. "
+        "Research only — not financial advice."
+    )
+    lines.append("")
+    lines.append(
+        f"`agent: {AGENT_NAME} | source: dexscreener-live | "
+        f"latency: {result.get('latency_ms', 0)} ms`"
+    )
+    return "\n".join(lines)
+
+
+def format_help(result: dict[str, Any]) -> str:
+    """Friendly menu with example prompts; Persian when the user wrote Persian."""
+    if result.get("lang") == "fa":
+        lines = [
+            f"### {AGENT_NAME} — سلام! 👋",
+            "",
+            "من توکن‌های سولانا را با داده‌ی زنده بررسی و از ۱۰۰ امتیاز می‌دهم؛ "
+            "بدون نیاز به آدرس طولانی. یکی از این‌ها را بفرست:",
+            "",
+            "- `BONK` — بررسی یک توکن با نماد یا نامش",
+            "- `check WIF` — گزارش کامل یک توکن",
+            "- `compare BONK vs WIF` — مقایسه‌ی رو‌در‌رو و برنده",
+            "- `top 3` — سه انتخاب برتر بازار الان",
+            "- `safest new tokens` — انتخاب‌های امن‌تر و آرام‌تر",
+            "- یا آدرس mint یک توکن (یا دو تا برای مقایسه) را بچسبان",
+            "",
+            "فقط پژوهش است، توصیه‌ی مالی نیست.",
+        ]
+    else:
+        lines = [
+            f"### {AGENT_NAME} — hi! 👋",
+            "",
+            "I research Solana tokens with live data and score them 0–100 — "
+            "no 44-character address needed. Try one of these:",
+            "",
+            "- `BONK` — deep-dive a token by symbol or name",
+            "- `check WIF` — full one-token report",
+            "- `compare BONK vs WIF` — head-to-head table + winner",
+            "- `top 3` — my top ranked picks right now",
+            "- `safest new tokens` — calmer, safer picks",
+            "- or paste a token mint address (two to compare)",
+            "",
+            "Research only — not financial advice.",
+        ]
+    lines.append("")
+    lines.append(f"`agent: {AGENT_NAME} | latency: {result.get('latency_ms', 0)} ms`")
+    return "\n".join(lines)
+
+
+_FA_HEADER = (
+    "سلام! نتیجه‌ی بررسی با داده‌ی زنده‌ی DexScreener اینجاست "
+    "(جدول و برچسب‌ها انگلیسی‌اند):"
+)
+
+
+# --------------------------------------------------------------------------
 # Reply formatting (ASI:One chat card friendly)
 # --------------------------------------------------------------------------
 
@@ -1001,10 +1341,20 @@ def _pick_lines(label: str, pick: dict[str, Any]) -> list[str]:
 
 def format_reply(result: dict[str, Any]) -> str:
     """Structured reply with the agent name printed, per the playbook."""
+    if result.get("kind") == "help":
+        return format_help(result)
+    if result.get("kind") == "symbol_lookup":
+        return format_symbol_lookup(result)
+    body: Optional[str] = None
     if result.get("kind") == "deep_dive":
-        return format_deep_dive(result)
-    if result.get("kind") == "compare":
-        return format_compare(result)
+        body = format_deep_dive(result)
+    elif result.get("kind") == "compare":
+        body = format_compare(result)
+    if body is not None:
+        if result.get("lang") == "fa":
+            head, _, rest = body.partition("\n")
+            return f"{head}\n\n{_FA_HEADER}\n{rest}"
+        return body
     lines = [f"### {AGENT_NAME} — Solana token research", ""]
     if result["simulated"]:
         lines.append(
@@ -1039,7 +1389,8 @@ def format_reply(result: dict[str, Any]) -> str:
 
     lines.append(
         "Reply `top 5`, `liquidity over 50k`, or `safer picks` to refine, "
-        "paste a token mint address for a deep-dive, or two mints to compare. "
+        "paste a token mint address for a deep-dive, or two mints to compare — "
+        "or just type a symbol like `BONK` or `compare BONK vs WIF`. "
         "Research only — not financial advice."
     )
     lines.append("")
