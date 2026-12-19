@@ -37,6 +37,11 @@
   .row button, button.ghost { background: #1e293b; color: #e6edf7;
     border: 1px solid #334155; padding: 7px 12px; font-size: 13px; margin-top: 0; }
   .btnrow { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  table.cmp { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 14px; }
+  table.cmp th, table.cmp td { border: 1px solid #22314f; padding: 6px 10px; text-align: left; }
+  table.cmp th { color: #9fb3c8; }
+  .excluded { margin-top: 12px; }
+  .excluded li { color: #9fb3c8; font-size: 14px; margin: 3px 0; }
   details { margin-top: 14px; }
   summary { cursor: pointer; color: #9fb3c8; font-weight: 600; }
   #csv { min-height: 64px; margin-top: 8px; }
@@ -74,6 +79,15 @@
 
   <div class="card" id="result" aria-live="polite">
     <p class="meta">Press “Run research” to score the sample pools.</p>
+  </div>
+
+  <div class="card" id="sample-compare">
+    <h2 style="margin-top:0">Sample compare output <span class="badge">SAMPLE — NO LOGIN NEEDED</span></h2>
+    <p class="meta">What <code>compare BONK vs WIF</code> returns in ASI:One — shown here on
+      bundled sample tokens (SCOUT vs HARBOR, sample data dated 2026-12-19) so you can see a
+      real compare result, including the excluded line, without an ASI:One login.
+      Live numbers in the agent come from DexScreener.</p>
+    <div id="sample-compare-body"></div>
   </div>
 
   <div class="card">
@@ -256,17 +270,35 @@ function run() {
   const alt = rest.length
     ? [...rest].sort((a, b) => flags(a).length - flags(b).length || score(b).total - score(a).total)[0]
     : null;
+  const excluded = rest.filter(p => p !== alt)
+    .sort((a, b) => score(b).total - score(a).total).slice(0, 6)
+    .map(p => {
+      let why;
+      if (p.liquidity_usd < 50000)
+        why = `liquidity ${fmtUsd(p.liquidity_usd)} is below the $50.0k eligibility floor`;
+      else if ((p.age_hours || 0) < 24)
+        why = `pool is only ${fmtAge(p.age_hours)} old (floor 24h)`;
+      else if (flags(p).length) why = flags(p)[0];
+      else why = `near miss — score ${score(p).total.toFixed(1)} is below the last pick's ${score(picks[picks.length - 1]).total.toFixed(1)}`;
+      return `<li>${p.symbol} (score ${score(p).total.toFixed(1)}) — ${why}</li>`;
+    }).join("");
   out.innerHTML =
     `<p><span class="badge">SIMULATED</span> Scored ${ranked.length} sample pools.</p>` + note +
     picks.map((p, i) => pickHtml((i + 1) + ".", p)).join("") +
     (alt ? `<div class="alt"><strong>Alternate if the top pick feels too risky:</strong>${pickHtml("Alternate pick:", alt)}</div>` : "") +
+    (excluded ? `<div class="excluded"><strong>Excluded / near misses (screened out, with reasons):</strong><ul>${excluded}</ul></div>` : "") +
     `<p class="meta">Research only — not financial advice.</p>`;
 }
 renderRows(SAMPLE);
 document.getElementById("run").addEventListener("click", run);
 document.getElementById("add-row").addEventListener("click", () =>
   renderRows([...poolsFromForm(), {...DEFAULTS}]));
-document.getElementById("reset-rows").addEventListener("click", () => renderRows(SAMPLE));
+document.getElementById("reset-rows").addEventListener("click", () => {
+  renderRows(SAMPLE);
+  document.getElementById("csv").value = "";
+  document.getElementById("sandbox-result").innerHTML = "";
+  run();  // fresh results for the reset sample — never stale output
+});
 document.getElementById("load-csv").addEventListener("click", () => {
   const pools = parseCsv(document.getElementById("csv").value);
   if (pools.length) { renderRows(pools); run(); }
@@ -287,6 +319,29 @@ document.getElementById("run-sandbox").addEventListener("click", () => {
     `cleanup: subprocess exited; nothing left running</p>` +
     ranked.slice(0, 3).map((p, i) => pickHtml((i + 1) + ".", p)).join("");
 });
+function compareHtml(a, b) {
+  const sa = score(a), sb = score(b);
+  const cell = (p, s, key) => ({
+    liquidity: fmtUsd(p.liquidity_usd), volume: fmtUsd(p.volume24_usd),
+    change: (p.price_change24 >= 0 ? "+" : "") + p.price_change24.toFixed(1) + "%",
+    age: fmtAge(p.age_hours), score: s.total.toFixed(1) + "/100",
+    flags: flags(p).length ? flags(p).join(" · ") : "none",
+  })[key];
+  const rows = [["Liquidity","liquidity"],["24h volume","volume"],["24h change","change"],
+                ["Pool age","age"],["Score","score"],["Risk flags","flags"]]
+    .map(([label, key]) => `<tr><td>${label}</td><td>${cell(a, sa, key)}</td><td>${cell(b, sb, key)}</td></tr>`).join("");
+  const tie = Math.abs(sa.total - sb.total) < 2;
+  const winner = sa.total > sb.total ? a : b, loser = winner === a ? b : a;
+  const verdict = tie
+    ? `<p><strong>Winner: too close to call</strong> — scores ${sa.total.toFixed(1)} vs ${sb.total.toFixed(1)} are within 2 points.</p>`
+    : `<p><strong>Winner: ${winner.symbol}</strong> — higher score (${score(winner).total.toFixed(1)} vs ${score(loser).total.toFixed(1)}).</p>` +
+      `<p class="meta"><strong>Excluded:</strong> ${loser.symbol} — score ${score(loser).total.toFixed(1)} vs ${score(winner).total.toFixed(1)}.</p>`;
+  return `<p><strong>${a.symbol} vs ${b.symbol}</strong> <span class="badge">SAMPLE</span></p>` +
+    `<table class="cmp"><tr><th>Metric</th><th>${a.symbol}</th><th>${b.symbol}</th></tr>${rows}</table>` +
+    verdict + `<p class="meta">Research only — not financial advice.</p>`;
+}
+document.getElementById("sample-compare-body").innerHTML =
+  compareHtml(SAMPLE[0], SAMPLE[3]);  // SCOUT vs HARBOR sample tokens
 run();
 </script>
 </body>

@@ -973,5 +973,42 @@ class TestSymbolLookup(unittest.TestCase):
             hosted.run_research("سلام", live=False)))
 
 
+
+class TestExcludedNearMisses(unittest.TestCase):
+    """v8: excluded / near-miss section with reasons (tester feedback)."""
+
+    def test_scan_lists_excluded_with_reasons(self):
+        result = scout.run_research(scout.EXAMPLE_PROMPT, live=False, now_ms=NOW_MS)
+        excluded = result["excluded"]
+        self.assertTrue(excluded)
+        symbols = [e["symbol"] for e in excluded]
+        # Picks and the alternate are never also listed as excluded.
+        self.assertNotIn(result["alternate"]["symbol"], symbols)
+        for pick in result["picks"]:
+            self.assertNotIn(pick["symbol"], symbols)
+        # Thin sample pools are screened out by the eligibility floor.
+        by_symbol = {e["symbol"]: e for e in excluded}
+        self.assertIn("below the $50.0k eligibility floor", by_symbol["COMET"]["reason"])
+        self.assertIn("near miss", by_symbol["EMBER"]["reason"])
+        reply = scout.format_reply(result)
+        self.assertIn("Excluded / near misses (screened out, with reasons):", reply)
+        self.assertIn("- COMET (score ", reply)
+
+    def test_compare_names_excluded_loser(self):
+        fetcher = lambda a: {MINT: [_fixture_pair()], MINT_B: [_pair_b()]}.get(a, [])
+        result = scout.run_research(
+            f"compare {MINT} vs {MINT_B}", pair_fetcher=fetcher, now_ms=NOW_MS
+        )
+        reply = scout.format_reply(result)
+        self.assertIn("Winner: Bonk (BONK)", reply)
+        self.assertIn("**Excluded:** dogwifhat (WIF)", reply)
+
+    def test_compare_tie_has_no_excluded_line(self):
+        twin = _fixture_pair(address=MINT_B)
+        twin["baseToken"] = {"address": MINT_B, "name": "Bonk Twin", "symbol": "BONK2"}
+        fetcher = lambda a: {MINT: [_fixture_pair()], MINT_B: [twin]}.get(a, [])
+        result = scout.compare_tokens(MINT, MINT_B, pair_fetcher=fetcher, now_ms=NOW_MS)
+        self.assertNotIn("**Excluded:**", scout.format_reply(result))
+
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,10 @@ What it does
    pools, e.g. WIF); other symbols resolve through search, with close
    matches listed for the user to pick instead of guessing. "help"
    shows a menu, and Persian messages get a Persian header/menu.
+8. Excluded / near misses (v8, tester feedback): scan replies list the
+   screened-out tokens with the one-line reason each missed the
+   shortlist (eligibility floor, risk flag, or near-miss score), and
+   compare replies name the excluded loser with its reason.
 
 Scoring model (100 points, every component shown to the user)
 -------------------------------------------------------------
@@ -538,9 +542,41 @@ def rank_pools(
                 -e["score"],
             ),
         )[0]
+    # Excluded / near misses (v8, tester feedback): screened-out tokens
+    # with the one-line reason each did not make the shortlist, so users
+    # can see what was rejected and why instead of only the winners.
+    floor_liq, floor_age = tiers[0]
+    last_pick_score = picks[-1]["score"] if picks else None
+    excluded = []
+    screened = [e for e in rest if e is not alternate]
+    for entry in sorted(screened, key=lambda e: e["score"], reverse=True)[:6]:
+        if entry["liquidity_usd"] < floor_liq:
+            reason = (
+                f"liquidity {fmt_usd(entry['liquidity_usd'])} is below the "
+                f"{fmt_usd(floor_liq)} eligibility floor"
+            )
+        elif entry["age_hours"] < floor_age:
+            reason = (
+                f"pool is only {fmt_age(entry['age_hours'])} old "
+                f"(floor {fmt_age(floor_age)})"
+            )
+        elif entry["risk_flags"]:
+            reason = entry["risk_flags"][0]
+        elif last_pick_score is not None:
+            reason = (
+                f"near miss \u2014 score {entry['score']:.1f} is below the last "
+                f"pick's {last_pick_score:.1f}"
+            )
+        else:
+            reason = "screened out by the ranking"
+        excluded.append({
+            "symbol": entry["symbol"], "score": entry["score"],
+            "reason": reason,
+        })
     return {
         "picks": picks,
         "alternate": alternate,
+        "excluded": excluded,
         "considered": len(scored),
         "eligibility_note": eligibility_note,
     }
@@ -700,6 +736,7 @@ def run_research(
         "live_error": live_error,
         "picks": ranked["picks"],
         "alternate": ranked["alternate"],
+        "excluded": ranked.get("excluded", []),
         "considered": ranked["considered"],
         "eligibility_note": ranked.get("eligibility_note"),
         "latency_ms": int((time.perf_counter() - started) * 1000),
@@ -1038,6 +1075,19 @@ def format_compare(result: dict[str, Any]) -> str:
         lines.append(
             f"**Winner: {wp['name']} ({wp['symbol']})** — "
             + "; ".join(result["winner_reasons"]) + "."
+        )
+    if winner is not None:
+        loser = right if winner is left else left
+        loser_pool = loser["pool"]
+        if loser["risk_flags"]:
+            why = loser["risk_flags"][0]
+        elif loser["verdict"] != winner["verdict"]:
+            why = f"verdict {loser['verdict']} vs {winner['verdict']}"
+        else:
+            why = f"score {loser['score']:.1f} vs {winner['score']:.1f}"
+        lines.append(
+            f"**Excluded:** {loser_pool['name']} ({loser_pool['symbol']})"
+            f" \u2014 {why}."
         )
     for side in (left, right):
         if side["pool"].get("url"):
@@ -1489,6 +1539,15 @@ def format_reply(result: dict[str, Any]) -> str:
         lines.extend(alt_lines[0:2])
         if alt["risk_flags"]:
             lines.append("   ⚠️ " + " · ".join(alt["risk_flags"]))
+        lines.append("")
+
+    excluded = result.get("excluded") or []
+    if excluded:
+        lines.append("**Excluded / near misses (screened out, with reasons):**")
+        for item in excluded:
+            lines.append(
+                f"- {item['symbol']} (score {item['score']:.1f}) \u2014 {item['reason']}"
+            )
         lines.append("")
 
     lines.append(
