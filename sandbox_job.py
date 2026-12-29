@@ -55,7 +55,9 @@ def main() -> int:
             "simulated": True,
             "picks": ranked["picks"],
             "alternate": ranked["alternate"],
+            "excluded": ranked["excluded"],
             "considered": ranked["considered"],
+            "data_as_of": scout._data_as_of(),
         }
     else:
         # Sample-data run: deterministic, labeled simulated by scout itself.

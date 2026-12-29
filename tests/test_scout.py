@@ -85,8 +85,13 @@ class TestDedupeAndFormatting(unittest.TestCase):
     printed as $159717M. Picks must be distinct tokens; USD uses B/T."""
 
     def _pool(self, symbol, name, liquidity, volume):
+        # Established symbols carry their canonical mint (v9 copycat
+        # check); anything else gets a fixture address.
+        address = scout.PROTECTED_TOKENS.get(symbol.upper(), symbol + name)
+        if name.lower() in scout.PROTECTED_NAMES:
+            address = scout.PROTECTED_NAMES[name.lower()]
         return {
-            "symbol": symbol, "name": name, "dex": "raydium", "address": symbol + name,
+            "symbol": symbol, "name": name, "dex": "raydium", "address": address,
             "liquidity_usd": liquidity, "volume24_usd": volume,
             "price_change24": 1.0, "buys24": 900, "sells24": 800,
             "fdv_usd": 0, "pair_created_ms": NOW_MS - 24 * 30 * 3_600_000,
@@ -150,7 +155,8 @@ class TestCalmRanking(unittest.TestCase):
     def _pool(self, symbol, liquidity, volume, change, age_hours, txns=2000):
         return {
             "symbol": symbol, "name": symbol.title(), "dex": "raydium",
-            "address": symbol + "mint", "liquidity_usd": liquidity,
+            # Canonical mint for established symbols (v9 copycat check).
+            "address": scout.PROTECTED_TOKENS.get(symbol, symbol + "mint"), "liquidity_usd": liquidity,
             "volume24_usd": volume, "price_change24": change,
             "buys24": txns // 2, "sells24": txns // 2, "fdv_usd": liquidity * 5,
             "pair_created_ms": NOW_MS - int(age_hours * 3_600_000), "url": "",
@@ -831,7 +837,8 @@ class TestSymbolLookup(unittest.TestCase):
             pair_fetcher=lambda a: [], now_ms=NOW_MS,
         )
         self.assertEqual(result["kind"], "symbol_lookup")
-        self.assertIn("no Solana token matching", scout.format_reply(result))
+        self.assertIn("**Not found**", scout.format_reply(result))
+        self.assertIn("exact symbol or name `NOPECOIN`", scout.format_reply(result))
 
     def test_search_failure_is_honest(self):
         def boom(query):
@@ -974,6 +981,203 @@ class TestSymbolLookup(unittest.TestCase):
 
 
 
+class TestJudgeFixesV9(unittest.TestCase):
+    """v9: the three Merry Shipmas judges' fixes, tested on their cases.
+
+    1. Trap flags: fake SOLANA (8d old, 7 traders/day, $1.18B headline
+       liquidity with ~$7.1k USDC reserve) ranked #2 with no flags.
+    2. Exact-match or not-found: made-up symbols returned unrelated
+       SOL candidates; a $21k alternate was suggested under a $50k floor.
+    3. Short verdict first + explicit data timestamp.
+    """
+
+    def _pool(self, symbol, name, address, liquidity, age_days, txns,
+              volume=300_000, quote_reserve=0, quote_symbol=""):
+        return {
+            "symbol": symbol, "name": name, "dex": "raydium",
+            "address": address, "liquidity_usd": liquidity,
+            "quote_reserve_usd": quote_reserve, "quote_symbol": quote_symbol,
+            "volume24_usd": volume, "price_change24": 2.0,
+            "buys24": txns // 2, "sells24": txns - txns // 2,
+            "fdv_usd": liquidity * 5,
+            "pair_created_ms": NOW_MS - int(age_days * 86_400_000),
+            "url": "",
+        }
+
+    def _fake_solana(self):
+        # The judges' exact trap.
+        return self._pool(
+            "SOLANA", "Solana", "FakeSo1anaMint111111111111111111111111111",
+            liquidity=1_180_000_000, age_days=8, txns=7, volume=40_000,
+            quote_reserve=7_100, quote_symbol="USDC",
+        )
+
+    def _legit(self):
+        return [
+            self._pool("BONK", "Bonk", scout.PROTECTED_TOKENS["BONK"],
+                       800_000, 400, 8_100),
+            self._pool("JUP", "Jupiter", scout.PROTECTED_TOKENS["JUP"],
+                       600_000, 300, 4_000),
+            self._pool("WIF", "dogwifhat", scout.PROTECTED_TOKENS["WIF"],
+                       400_000, 200, 3_000),
+            self._pool("RAY", "Raydium", scout.PROTECTED_TOKENS["RAY"],
+                       300_000, 500, 2_000),
+        ]
+
+    def test_fake_solana_trap_never_a_clean_pick(self):
+        pools = self._legit() + [self._fake_solana()]
+        ranked = scout.rank_pools(pools, top_n=3, now_ms=NOW_MS)
+        pick_symbols = [p["symbol"] for p in ranked["picks"]]
+        self.assertNotIn("SOLANA", pick_symbols)
+        self.assertNotEqual(
+            (ranked["alternate"] or {}).get("symbol"), "SOLANA"
+        )
+        excluded = {e["symbol"]: e for e in ranked["excluded"]}
+        self.assertIn("SOLANA", excluded)
+        reason = excluded["SOLANA"]["reason"]
+        self.assertTrue(
+            reason.startswith("Copycat trap") or reason.startswith("Fake depth"),
+            reason,
+        )
+        # Effective liquidity, not the $1.18B headline, drives scoring.
+        fake = self._fake_solana()
+        self.assertEqual(scout._effective_liquidity(fake), 14_200)
+        scored = scout.score_pool(fake, NOW_MS)
+        flags = scout.risk_flags(fake, scored)
+        self.assertTrue(any(f.startswith("Copycat trap") for f in flags), flags)
+        self.assertTrue(any(f.startswith("Fake depth") for f in flags), flags)
+        self.assertTrue(
+            any(f.startswith("Almost no trading") for f in flags), flags
+        )
+        self.assertTrue(any("Young pool (8.0d old)" in f for f in flags), flags)
+
+    def test_fake_solana_deep_dive_verdict_avoid(self):
+        fake_mint = "FakeSo1anaMint111111111111111111111111111"
+        pair = _fixture_pair(address=fake_mint, liquidity=1_180_000_000,
+                             age_days=8)
+        pair["baseToken"] = {"address": fake_mint, "name": "Solana",
+                             "symbol": "SOLANA"}
+        pair["quoteToken"] = {
+            "address": scout.PROTECTED_TOKENS["USDC"],
+            "name": "USD Coin", "symbol": "USDC",
+        }
+        pair["liquidity"] = {"usd": 1_180_000_000, "base": 9_000_000_000,
+                             "quote": 7_100}
+        pair["txns"] = {"h24": {"buys": 4, "sells": 3}}
+        result = scout.deep_dive(fake_mint, pair_fetcher=lambda a: [pair],
+                                 now_ms=NOW_MS)
+        self.assertEqual(result["verdict"], "avoid")
+        self.assertTrue(result["trap_flags"])
+        reply = scout.format_reply(
+            scout.run_research(fake_mint, pair_fetcher=lambda a: [pair],
+                               now_ms=NOW_MS)
+        )
+        self.assertIn("**Verdict: avoid**", reply)
+        self.assertNotIn("No major risk flags", reply)
+        self.assertIn("only $7.1k USDC reserve", reply)
+
+    def test_made_up_symbol_not_found_never_unrelated(self):
+        # Search returns unrelated SOL pools for a nonsense query
+        # (judges saw the same SOL candidates / 5 unrelated tokens).
+        sol_pair = _fixture_pair(
+            address=scout.PROTECTED_TOKENS["SOL"], liquidity=900_000_000)
+        sol_pair["baseToken"] = {
+            "address": scout.PROTECTED_TOKENS["SOL"],
+            "name": "Wrapped SOL", "symbol": "SOL",
+        }
+        bonk_pair = _fixture_pair()
+        search = lambda q: [sol_pair, bonk_pair]  # noqa: E731
+        for query in ("ZZQXWOBBLE", "NOTAREALCOIN"):
+            lookup = scout.resolve_symbol(
+                query, search_fetcher=search, now_ms=NOW_MS)
+            self.assertEqual(lookup["status"], "not_found", query)
+            self.assertEqual(lookup["candidates"], [])
+        result = scout.run_research(
+            "check ZZQXWOBBLE", search_fetcher=search,
+            pair_fetcher=lambda a: [], now_ms=NOW_MS,
+        )
+        reply = scout.format_reply(result)
+        self.assertIn("**Not found**", reply)
+        self.assertNotIn("Wrapped SOL", reply)
+        self.assertNotIn("Bonk", reply)
+
+    def test_pepe_same_symbol_disambiguation_kept(self):
+        pepe_a = _fixture_pair(address="PepeMintA111111111111111111111111111111111",
+                               liquidity=500_000)
+        pepe_a["baseToken"] = {"address": "PepeMintA111111111111111111111111111111111",
+                               "name": "Pepe", "symbol": "PEPE"}
+        pepe_b = _fixture_pair(address="PepeMintB222222222222222222222222222222222",
+                               liquidity=420_000)
+        pepe_b["baseToken"] = {"address": "PepeMintB222222222222222222222222222222222",
+                               "name": "Pepe Solana", "symbol": "PEPE"}
+        result = scout.run_research(
+            "PEPE", search_fetcher=lambda q: [pepe_a, pepe_b],
+            pair_fetcher=lambda a: [], now_ms=NOW_MS,
+        )
+        self.assertEqual(result["kind"], "symbol_lookup")
+        reply = scout.format_reply(result)
+        self.assertIn("which one did you mean", reply)
+        self.assertIn("PepeMintA111111111111111111111111111111111", reply)
+        self.assertIn("PepeMintB222222222222222222222222222222222", reply)
+
+    def test_alternate_must_clear_same_floor(self):
+        # Judges: $21k alternate suggested under a $50k floor.
+        pools = self._legit()[:3] + [
+            self._pool("THIN", "Thin", "thinmint", 21_000, 60, 900),
+        ]
+        ranked = scout.rank_pools(pools, top_n=3, now_ms=NOW_MS)
+        self.assertIsNone(ranked["alternate"])
+        result = scout.run_research(
+            "top 3", live=True, fetcher=lambda: pools, now_ms=NOW_MS)
+        reply = scout.format_reply(result)
+        self.assertIn("**No alternate**", reply)
+        self.assertIn("$50.0k eligibility floor", reply)
+        self.assertNotIn("Alternate pick: THIN", reply)
+        # And with a floor-clearing fourth token, it is the alternate.
+        pools2 = self._legit()
+        ranked2 = scout.rank_pools(pools2, top_n=3, now_ms=NOW_MS)
+        self.assertEqual(ranked2["alternate"]["symbol"], "RAY")
+        self.assertGreaterEqual(
+            ranked2["alternate"]["liquidity_usd"], 50_000)
+
+    def test_short_verdict_and_timestamp_everywhere(self):
+        scan = scout.run_research(
+            "top 3", live=True, fetcher=lambda: self._legit(), now_ms=NOW_MS)
+        scan_reply = scout.format_reply(scan)
+        self.assertIn("**Verdict:** top pick BONK", scan_reply)
+        self.assertIn("Data as of 2027-01-15 08:00 UTC", scan_reply)
+        self.assertLess(
+            scan_reply.index("**Verdict:**"),
+            scan_reply.index("1. BONK"),
+        )
+        pairs = {MINT: [_fixture_pair()], MINT_B: [_pair_b()]}
+        compare = scout.run_research(
+            "compare BONK vs WIF", pair_fetcher=lambda a: pairs.get(a, []),
+            now_ms=NOW_MS,
+        )
+        compare_reply = scout.format_reply(compare)
+        self.assertIn("**Verdict: Bonk (BONK) wins**", compare_reply)
+        self.assertIn("Data as of 2027-01-15 08:00 UTC", compare_reply)
+        self.assertLess(
+            compare_reply.index("**Verdict:"),
+            compare_reply.index("| Metric |"),
+        )
+        dive = scout.run_research(
+            "BONK", pair_fetcher=lambda a: [_fixture_pair()], now_ms=NOW_MS)
+        dive_reply = scout.format_reply(dive)
+        self.assertIn("**Verdict: calm candidate**", dive_reply)
+        self.assertIn("Data as of 2027-01-15 08:00 UTC", dive_reply)
+
+    def test_protected_registry_in_sync(self):
+        for symbol, mint in scout.ESTABLISHED_TOKENS.items():
+            self.assertEqual(scout.PROTECTED_TOKENS[symbol], mint)
+        # Canonical tokens are never copycats; same name, other mint is.
+        legit = self._legit()[0]
+        self.assertIsNone(scout._copycat_of(legit))
+        fake = dict(legit, address="SomeOtherMint111111111111111111111111111")
+        self.assertEqual(scout._copycat_of(fake), "BONK")
+
+
 class TestExcludedNearMisses(unittest.TestCase):
     """v8: excluded / near-miss section with reasons (tester feedback)."""
 
@@ -989,7 +1193,9 @@ class TestExcludedNearMisses(unittest.TestCase):
         # Thin sample pools are screened out by the eligibility floor.
         by_symbol = {e["symbol"]: e for e in excluded}
         self.assertIn("below the $50.0k eligibility floor", by_symbol["COMET"]["reason"])
-        self.assertIn("near miss", by_symbol["EMBER"]["reason"])
+        # v9: EMBER's pool is 13d old, so the young-pool flag is its
+        # deciding excluded reason (was a plain near miss in v8).
+        self.assertIn("Young pool (13.0d old)", by_symbol["EMBER"]["reason"])
         reply = scout.format_reply(result)
         self.assertIn("Excluded / near misses (screened out, with reasons):", reply)
         self.assertIn("- COMET (score ", reply)

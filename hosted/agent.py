@@ -11,7 +11,13 @@ scans live pools (DexScreener public API, stdlib urllib, 6s timeout),
 scores them 0-100 on liquidity / volume / momentum / activity / maturity,
 and replies with a ranked shortlist, plain-language reasons, risk flags,
 and an alternate pick, plus an excluded / near-misses section with the
-reason each screened-out token missed the shortlist (v8). If live data
+reason each screened-out token missed the shortlist (v8). Judge fixes
+(v9): trap flags first (copycat names, fake headline liquidity checked
+against the quote-side reserve, almost-no-trading and young pools — a
+trap never ranks as a clean pick), exact-match-or-not-found symbol
+lookup, an alternate that must clear the same eligibility floor as the
+picks, and a short verdict with an explicit data timestamp leading
+every reply. If live data
 is unavailable it answers from
 bundled sample data and labels the result simulated. Research only —
 not financial advice.
@@ -166,6 +172,97 @@ def fmt_usd(n: float) -> str:
 
 _TOKEN_ALIASES = {"solana": "sol", "wrapped solana": "sol", "wsol": "sol"}
 
+# Canonical mints of established tokens (v9, judges' notes): a token that
+# borrows one of these symbols/names but carries a different mint is a
+# copycat. Keep in sync with ESTABLISHED_TOKENS below (a test pins the
+# overlap); SOL/USDC/USDT are added here because impersonating them is
+# the classic trap (judges caught a fake 8-day-old "SOLANA" ranked #2).
+PROTECTED_TOKENS: dict[str, str] = {
+    "SOL": "So11111111111111111111111111111111111111112",
+    # The judges' trap wore the symbol SOLANA, not SOL.
+    "SOLANA": "So11111111111111111111111111111111111111112",
+    "USDC": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "USDT": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+    "BONK": "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+    "WIF": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+    "POPCAT": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+    "MEW": "MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5",
+    "JUP": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+    "RAY": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
+    "PYTH": "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3",
+    "JTO": "jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL",
+    "ORCA": "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE",
+    "SAMO": "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU",
+    "FARTCOIN": "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump",
+    "TRUMP": "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN",
+    "PENGU": "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv",
+    "AI16Z": "HeLp6NuQkmYB4pYWo2zYs22mESHXPQYzXbB8n4V98jwC",
+    "ELIZAOS": "DuMbhu7mvQvqQHGcnikDgb4XegXJRyhUBfdU22uELiZA",
+}
+
+# Normalized established names -> canonical mint (exact match only).
+PROTECTED_NAMES: dict[str, str] = {
+    "solana": PROTECTED_TOKENS["SOL"],
+    "wrapped sol": PROTECTED_TOKENS["SOL"],
+    "wrapped solana": PROTECTED_TOKENS["SOL"],
+    "usd coin": PROTECTED_TOKENS["USDC"],
+    "tether usd": PROTECTED_TOKENS["USDT"],
+    "bonk": PROTECTED_TOKENS["BONK"],
+    "dogwifhat": PROTECTED_TOKENS["WIF"],
+    "popcat": PROTECTED_TOKENS["POPCAT"],
+    "jupiter": PROTECTED_TOKENS["JUP"],
+    "raydium": PROTECTED_TOKENS["RAY"],
+    "orca": PROTECTED_TOKENS["ORCA"],
+    "fartcoin": PROTECTED_TOKENS["FARTCOIN"],
+    "pudgy penguins": PROTECTED_TOKENS["PENGU"],
+}
+
+
+def _effective_liquidity(pool: dict[str, Any]) -> float:
+    """
+    Liquidity you can actually exit against (v9).
+
+    Headline pool liquidity counts both sides; when the base token is
+    worthless-but-huge-supply, the headline can read $1.18B while the
+    quote-side (USDC/SOL) reserve is only ~$7.1k (judges' example).
+    Effective liquidity caps the headline at twice the quote reserve.
+    Pools without quote-reserve data keep their headline value.
+    """
+    headline = float(pool.get("liquidity_usd") or 0)
+    quote_reserve = float(pool.get("quote_reserve_usd") or 0)
+    if quote_reserve > 0:
+        return min(headline, 2 * quote_reserve)
+    return headline
+
+
+def _copycat_of(pool: dict[str, Any]) -> Optional[str]:
+    """
+    Established symbol this pool impersonates, or None.
+
+    Exact symbol/name match against PROTECTED_TOKENS/PROTECTED_NAMES
+    with a different mint = copycat. The canonical token itself (mint
+    matches) is never a copycat.
+    """
+    address = str(pool.get("address") or "")
+    symbol = str(pool.get("symbol") or "").strip().strip("$").upper()
+    canonical = PROTECTED_TOKENS.get(symbol)
+    if canonical and address and address != canonical:
+        return symbol
+    name = " ".join(str(pool.get("name") or "").lower().split())
+    canonical = PROTECTED_NAMES.get(name)
+    if canonical and address and address != canonical:
+        return name.upper()
+    return None
+
+
+def _data_as_of(now_ms: Optional[int] = None) -> str:
+    """Explicit UTC timestamp for the data behind a reply (v9)."""
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    return datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).strftime(
+        "%Y-%m-%d %H:%M UTC"
+    )
+
 
 def _token_keys(entry: dict[str, Any]) -> set[str]:
     """Normalized symbol/name keys; SOL variants collapse to one token."""
@@ -204,7 +301,9 @@ def fmt_age(hours: float) -> str:
 
 def score_pool(pool: dict[str, Any], now_ms: int) -> dict[str, Any]:
     """Score one normalized pool. Returns total, breakdown, and inputs."""
-    reserve = float(pool.get("liquidity_usd") or 0)
+    # Effective (exit-able) liquidity, not the headline: a pool whose
+    # quote reserve contradicts its headline must not score as deep.
+    reserve = _effective_liquidity(pool)
     vol24 = float(pool.get("volume24_usd") or 0)
     chg24 = float(pool.get("price_change24") or 0)
     txns = int(pool.get("buys24") or 0) + int(pool.get("sells24") or 0)
@@ -247,22 +346,79 @@ def score_pool(pool: dict[str, Any], now_ms: int) -> dict[str, Any]:
         "inputs": {
             "reserve": reserve, "vol24": vol24, "chg24": chg24,
             "txns": txns, "age_hours": _round1(age_hours),
+            "headline_reserve": float(pool.get("liquidity_usd") or 0),
+            "quote_reserve": float(pool.get("quote_reserve_usd") or 0),
         },
     }
 
 
+def trap_flags(pool: dict[str, Any], scored: dict[str, Any]) -> list[str]:
+    """
+    Hard trap flags (v9, judges' notes). A pool with any of these must
+    never rank as a clean pick or alternate, whatever its score:
+
+    - copycat name/symbol impersonating an established token while the
+      pool is young (<30d) or thinly traded (<100 trades/24h);
+    - fake depth: headline liquidity mostly the token itself, quote
+      reserve under a quarter of the headline (judges: $1.18B headline,
+      ~$7.1k USDC reserve, reported with no flags);
+    - almost no trading (<25 buys+sells in 24h; judges: 7 traders/day).
+    """
+    inp = scored["inputs"]
+    age, txns = inp["age_hours"], inp["txns"]
+    headline, quote = inp["headline_reserve"], inp["quote_reserve"]
+    flags: list[str] = []
+    copycat = _copycat_of(pool)
+    if copycat and (age < 30 * 24 or txns < 100):
+        flags.append(
+            f"Copycat trap — '{pool.get('name')} ({pool.get('symbol')})' "
+            f"copies {copycat} but the mint is different, and the pool is "
+            f"{fmt_age(age)} old with {txns} trades in 24h"
+        )
+    if headline > 0 and quote > 0 and 2 * quote < 0.5 * headline:
+        quote_symbol = str(pool.get("quote_symbol") or "quote")
+        flags.append(
+            f"Fake depth — headline liquidity {fmt_usd(headline)} but only "
+            f"{fmt_usd(quote)} {quote_symbol} reserve; effective liquidity "
+            f"{fmt_usd(inp['reserve'])}"
+        )
+    if txns < 25:
+        flags.append(
+            f"Almost no trading — {txns} buys+sells in 24h; activity is "
+            "too thin to trust the price"
+        )
+    return flags
+
+
 def risk_flags(pool: dict[str, Any], scored: dict[str, Any]) -> list[str]:
-    """Plain-language risk flags, each with its trigger value."""
+    """Plain-language risk flags, each with its trigger value.
+
+    Trap flags come first so the first flag is always the deciding one.
+    """
     inp = scored["inputs"]
     reserve, vol24, chg24, age = inp["reserve"], inp["vol24"], inp["chg24"], inp["age_hours"]
+    txns = inp["txns"]
     buys = int(pool.get("buys24") or 0)
     sells = int(pool.get("sells24") or 0)
     fdv = float(pool.get("fdv_usd") or 0)
-    flags: list[str] = []
+    flags: list[str] = trap_flags(pool, scored)
+    copycat = _copycat_of(pool)
+    if copycat and not any(f.startswith("Copycat trap") for f in flags):
+        flags.append(
+            f"Copycat name — '{pool.get('name')} ({pool.get('symbol')})' "
+            f"copies {copycat} but the mint is different; verify before trusting"
+        )
     if reserve < 10_000:
         flags.append(f"Low liquidity ({fmt_usd(reserve)} reserve) — price is easy to move")
     if age < 24:
         flags.append(f"Very new pool ({fmt_age(age)} old) — high rug / volatility risk")
+    elif age < 14 * 24:
+        flags.append(
+            f"Young pool ({fmt_age(age)} old) — copycats and rugs cluster "
+            "in the first two weeks"
+        )
+    if 25 <= txns < 50:
+        flags.append(f"Very few trades in 24h ({txns} buys+sells) — thin activity")
     if chg24 < -20:
         flags.append(f"Down {abs(chg24):.1f}% in 24h — sharp fall")
     if chg24 > 80:
@@ -317,12 +473,30 @@ def _normalize_dexscreener_pair(pair: dict[str, Any]) -> Optional[dict[str, Any]
     if not symbol:
         return None
     txns24 = (pair.get("txns") or {}).get("h24") or {}
+    # Quote-side reserve in USD (v9): liquidity.quote is an amount of
+    # quote tokens. Stables price at $1; otherwise priceUsd/priceNative
+    # is the quote token's USD price. This is the reserve an exit
+    # actually draws on, whatever the headline liquidity claims.
+    liquidity = pair.get("liquidity") or {}
+    quote_token = pair.get("quoteToken") or {}
+    quote_symbol = str(quote_token.get("symbol") or "")
+    quote_amount = float(liquidity.get("quote") or 0)
+    price_usd = float(pair.get("priceUsd") or 0)
+    price_native = float(pair.get("priceNative") or 0)
+    if quote_amount > 0 and quote_symbol.upper() in ("USDC", "USDT"):
+        quote_reserve_usd = quote_amount
+    elif quote_amount > 0 and price_usd > 0 and price_native > 0:
+        quote_reserve_usd = quote_amount * price_usd / price_native
+    else:
+        quote_reserve_usd = 0.0
     return {
         "symbol": symbol,
         "name": str(base.get("name") or symbol),
         "dex": str(pair.get("dexId") or ""),
         "address": str(base.get("address") or ""),
-        "liquidity_usd": float((pair.get("liquidity") or {}).get("usd") or 0),
+        "liquidity_usd": float(liquidity.get("usd") or 0),
+        "quote_reserve_usd": quote_reserve_usd,
+        "quote_symbol": quote_symbol,
         "volume24_usd": float((pair.get("volume") or {}).get("h24") or 0),
         "price_change24": float((pair.get("priceChange") or {}).get("h24") or 0),
         "buys24": int(txns24.get("buys") or 0),
@@ -404,7 +578,9 @@ def fetch_live_pools(query: str = "solana", timeout: float = LIVE_TIMEOUT_SECOND
     # (a deep but dead pool, e.g. $2.5B liquidity / $36 volume, must not
     # shadow the token's actually traded pool).
     def _depth_activity(p: dict[str, Any]) -> float:
-        return _log10(p["liquidity_usd"]) + _log10(p["volume24_usd"] + 1)
+        # Effective liquidity: a fake-depth pool must not shadow the
+        # token's actually traded pool (v9).
+        return _log10(_effective_liquidity(p)) + _log10(p["volume24_usd"] + 1)
 
     best: dict[str, dict[str, Any]] = {}
     for pool in pools:
@@ -458,11 +634,18 @@ def rank_pools(
     safer: bool = False,
     now_ms: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Score, filter, and rank pools. Always returns picks + an alternate."""
+    """Score, filter, and rank pools.
+
+    Trap-flagged pools (v9) are never picks or the alternate, whatever
+    their score; they surface only in the excluded list with the trap
+    reason. The alternate must clear the same eligibility floor as the
+    picks — no below-floor suggestion (judges caught a $21k alternate
+    under a $50k floor).
+    """
     now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
     scored = []
     for pool in pools:
-        if float(pool.get("liquidity_usd") or 0) < min_liquidity:
+        if _effective_liquidity(pool) < min_liquidity:
             continue
         s = score_pool(pool, now_ms)
         entry = {
@@ -475,18 +658,28 @@ def rank_pools(
             "breakdown": s["breakdown"],
             "reason": reason_line(pool, s),
             "risk_flags": risk_flags(pool, s),
-            "liquidity_usd": float(pool.get("liquidity_usd") or 0),
+            "trap_flags": trap_flags(pool, s),
+            # Effective liquidity everywhere a threshold applies.
+            "liquidity_usd": _effective_liquidity(pool),
+            "headline_liquidity_usd": float(pool.get("liquidity_usd") or 0),
+            "quote_reserve_usd": float(pool.get("quote_reserve_usd") or 0),
+            "quote_symbol": str(pool.get("quote_symbol") or ""),
             "volume24_usd": float(pool.get("volume24_usd") or 0),
             "price_change24": float(pool.get("price_change24") or 0),
             "age_hours": s["inputs"]["age_hours"],
         }
         scored.append(entry)
 
+    # Traps sink below every clean pool before dedupe, so a copycat can
+    # never shadow the real token it impersonates.
     if safer:
         # Penalize each risk flag hard so calmer pools rise to the top.
-        scored.sort(key=lambda e: e["score"] - 10 * len(e["risk_flags"]), reverse=True)
+        scored.sort(
+            key=lambda e: (bool(e["trap_flags"]),
+                           -(e["score"] - 10 * len(e["risk_flags"])))
+        )
     else:
-        scored.sort(key=lambda e: e["score"], reverse=True)
+        scored.sort(key=lambda e: (bool(e["trap_flags"]), -e["score"]))
 
     # One pick per token: duplicate symbols/names (e.g. SOL variants from
     # different mints) collapse to their highest-scored pool, so the picks
@@ -505,9 +698,10 @@ def rank_pools(
     )
     picks: list[dict[str, Any]] = []
     eligibility_note: Optional[str] = None
+    clean = [e for e in unique if not e["trap_flags"]]
     for tier_idx, (floor_liq, floor_age) in enumerate(tiers):
         eligible = [
-            e for e in unique
+            e for e in clean
             if e["liquidity_usd"] >= floor_liq and e["age_hours"] >= floor_age
         ]
         if len(eligible) >= top_n or tier_idx == len(tiers) - 1:
@@ -520,22 +714,25 @@ def rank_pools(
                     "treat newer / thinner picks with extra caution."
                 )
             break
-    if len(picks) < top_n:  # fewer candidates than top_n overall
-        picks = unique[:top_n]
+    if len(picks) < top_n:  # fewer clean candidates than top_n overall
+        picks = clean[:top_n]
     picked_ids = {id(e) for e in picks}
     rest = [e for e in unique if id(e) not in picked_ids]
+    # Alternate = calmest distinct remaining token that clears the SAME
+    # floor as the picks (tiers[0]) with no trap flags; if none does,
+    # there is no alternate — never a below-floor suggestion (v9).
+    floor_liq, floor_age = tiers[0]
+    alternate_candidates = [
+        e for e in rest
+        if not e["trap_flags"]
+        and e["liquidity_usd"] >= floor_liq
+        and e["age_hours"] >= floor_age
+    ]
     alternate = None
-    if rest:
-        # Alternate = calmest distinct remaining token: eligible-floor
-        # pools first, then fewest flags, then score.
-        floor_liq, floor_age = tiers[0]
+    if alternate_candidates:
         alternate = sorted(
-            rest,
-            key=lambda e: (
-                not (e["liquidity_usd"] >= floor_liq and e["age_hours"] >= floor_age),
-                len(e["risk_flags"]),
-                -e["score"],
-            ),
+            alternate_candidates,
+            key=lambda e: (len(e["risk_flags"]), -e["score"]),
         )[0]
     # Excluded / near misses (v8, tester feedback): screened-out tokens
     # with the one-line reason each did not make the shortlist, so users
@@ -544,8 +741,12 @@ def rank_pools(
     last_pick_score = picks[-1]["score"] if picks else None
     excluded = []
     screened = [e for e in rest if e is not alternate]
-    for entry in sorted(screened, key=lambda e: e["score"], reverse=True)[:6]:
-        if entry["liquidity_usd"] < floor_liq:
+    # Traps first: the user must see what was rejected as a trap.
+    screened.sort(key=lambda e: (not e["trap_flags"], -e["score"]))
+    for entry in screened[:6]:
+        if entry["trap_flags"]:
+            reason = entry["trap_flags"][0]
+        elif entry["liquidity_usd"] < floor_liq:
             reason = (
                 f"liquidity {fmt_usd(entry['liquidity_usd'])} is below the "
                 f"{fmt_usd(floor_liq)} eligibility floor"
@@ -574,6 +775,8 @@ def rank_pools(
         "excluded": excluded,
         "considered": len(scored),
         "eligibility_note": eligibility_note,
+        "floor_liquidity_usd": tiers[0][0],
+        "floor_age_hours": tiers[0][1],
     }
 
 
@@ -627,6 +830,7 @@ def run_research(
         result["lang"] = lang
         result["source"] = "dexscreener-live"
         result["simulated"] = False
+        result.setdefault("data_as_of", _data_as_of(now_ms))
         result["extra_addresses"] = max(0, len(addresses) - (2 if len(addresses) >= 2 else 1))
         result["latency_ms"] = int((time.perf_counter() - started) * 1000)
         return result
@@ -637,6 +841,7 @@ def run_research(
         result["lang"] = lang
         result.setdefault("source", "dexscreener-live")
         result.setdefault("simulated", False)
+        result.setdefault("data_as_of", _data_as_of(now_ms))
         result["latency_ms"] = int((time.perf_counter() - started) * 1000)
         return result
 
@@ -734,6 +939,8 @@ def run_research(
         "excluded": ranked.get("excluded", []),
         "considered": ranked["considered"],
         "eligibility_note": ranked.get("eligibility_note"),
+        "floor_liquidity_usd": ranked.get("floor_liquidity_usd", 50_000),
+        "data_as_of": _data_as_of(now_ms),
         "latency_ms": int((time.perf_counter() - started) * 1000),
     }
 
@@ -769,6 +976,9 @@ def _verdict(pool: dict[str, Any], scored: dict[str, Any], flags: list[str]) -> 
     """avoid / watch / calm candidate, with the deciding reason."""
     inp = scored["inputs"]
     reserve, age, score = inp["reserve"], inp["age_hours"], scored["total"]
+    traps = trap_flags(pool, scored)
+    if traps:
+        return "avoid", traps[0]
     if reserve < 10_000:
         return "avoid", f"liquidity is only {fmt_usd(reserve)} — exits can move the price hard"
     if age < 24:
@@ -807,7 +1017,7 @@ def deep_dive(
             pools.append(pool)
     if not pools:
         return {"kind": "deep_dive", "address": address, "found": False, "error": None}
-    pool = max(pools, key=lambda p: p["liquidity_usd"])  # deepest liquidity
+    pool = max(pools, key=_effective_liquidity)  # deepest effective liquidity
     scored = score_pool(pool, now_ms)
     flags = risk_flags(pool, scored)
     verdict, verdict_reason = _verdict(pool, scored, flags)
@@ -816,6 +1026,7 @@ def deep_dive(
         "address": address,
         "found": True,
         "error": None,
+        "data_as_of": _data_as_of(now_ms),
         "pairs_considered": len(pools),
         "pool": pool,
         "score": scored["total"],
@@ -823,6 +1034,7 @@ def deep_dive(
         "age_hours": scored["inputs"]["age_hours"],
         "reason": reason_line(pool, scored),
         "risk_flags": flags,
+        "trap_flags": trap_flags(pool, scored),
         "verdict": verdict,
         "verdict_reason": verdict_reason,
     }
@@ -866,15 +1078,29 @@ def format_deep_dive(result: dict[str, Any]) -> str:
 
     pool = result["pool"]
     b = result["breakdown"]
+    # Short verdict first, receipts below (v9, judges: "concise").
+    lines.append(
+        f"**Verdict: {result['verdict']}** — {result['verdict_reason']}. "
+        f"Data as of {result.get('data_as_of', _data_as_of())}."
+    )
+    lines.append("")
     lines.append(f"**{pool['name']} ({pool['symbol']}) — score {result['score']:.1f}/100** "
                  f"(liquidity {b['liquidity']:.0f} · volume {b['volume']:.0f} · "
                  f"momentum {b['momentum']:.0f} · activity {b['activity']:.0f} · "
                  f"maturity {b['maturity']:.0f})")
     lines.append(f"   Mint: `{address}`")
     lines.append(f"   {result['reason']}")
+    effective = _effective_liquidity(pool)
+    liquidity_fact = f"liquidity {fmt_usd(effective)}"
+    if effective < 0.9 * float(pool["liquidity_usd"]):
+        liquidity_fact += (
+            f" effective (headline {fmt_usd(pool['liquidity_usd'])}, only "
+            f"{fmt_usd(float(pool.get('quote_reserve_usd') or 0))} "
+            f"{pool.get('quote_symbol') or 'quote'} reserve)"
+        )
     facts = [
         f"Price {_fmt_price(float(pool.get('price_usd') or 0))}",
-        f"liquidity {fmt_usd(pool['liquidity_usd'])}",
+        liquidity_fact,
         f"24h volume {fmt_usd(pool['volume24_usd'])}",
         f"24h change {pool['price_change24']:+.1f}%",
         f"pool age {fmt_age(result['age_hours'])}",
@@ -893,7 +1119,6 @@ def format_deep_dive(result: dict[str, Any]) -> str:
         lines.append("   ⚠️ " + " · ".join(result["risk_flags"]))
     else:
         lines.append("   No major risk flags from the checks I run.")
-    lines.append(f"   **Verdict: {result['verdict']}** — {result['verdict_reason']}.")
     if pool.get("url"):
         lines.append(f"   {pool['url']}")
     lines.append("")
@@ -978,6 +1203,7 @@ def compare_tokens(
         "found": bool(left["found"] and right["found"]),
         "winner": None,
         "winner_reasons": [],
+        "data_as_of": _data_as_of(now_ms),
     }
     if result["found"]:
         outcome = _compare_winner(left, right)
@@ -991,7 +1217,7 @@ def _compare_cell(result: dict[str, Any], key: str) -> str:
     if key == "price":
         return _fmt_price(float(pool.get("price_usd") or 0))
     if key == "liquidity":
-        return fmt_usd(pool["liquidity_usd"])
+        return fmt_usd(_effective_liquidity(pool))
     if key == "fdv":
         return fmt_usd(pool["fdv_usd"]) if pool.get("fdv_usd") else "not reported"
     if key == "volume":
@@ -1045,6 +1271,22 @@ def format_compare(result: dict[str, Any]) -> str:
         return "\n".join(lines)
 
     lp, rp = left["pool"], right["pool"]
+    winner = result["winner"]
+    # Short verdict first, table receipts below (v9).
+    if winner is None:
+        lines.append(
+            "**Verdict: too close to call** — "
+            + "; ".join(result["winner_reasons"])
+            + f". Data as of {result.get('data_as_of', _data_as_of())}."
+        )
+    else:
+        wp = winner["pool"]
+        lines.append(
+            f"**Verdict: {wp['name']} ({wp['symbol']}) wins** — "
+            + "; ".join(result["winner_reasons"])
+            + f". Data as of {result.get('data_as_of', _data_as_of())}."
+        )
+    lines.append("")
     lines.append(f"**{lp['name']} ({lp['symbol']}) vs {rp['name']} ({rp['symbol']})**")
     lines.append(f"   `{left['address']}` vs `{right['address']}`")
     lines.append("")
@@ -1278,12 +1520,12 @@ def resolve_symbol(
             factor = 0.5
         else:  # brand-new pool: copycat territory
             factor = 0.25
-        return float(p["liquidity_usd"]) * factor
+        return _effective_liquidity(p) * factor
 
     def _rank_key(p: dict[str, Any]) -> tuple[float, float, float, float]:
         return (
             _established_liquidity(p),
-            float(p["liquidity_usd"]),
+            _effective_liquidity(p),
             _age_hours(p),
             float(p["volume24_usd"]),  # tie-breaker only, never a driver
         )
@@ -1337,8 +1579,15 @@ def resolve_symbol(
     exact_symbol = [
         p for p in candidates if p["symbol"].strip().strip("$").lower() == q
     ]
-    exact_name = [p for p in candidates if p["name"].lower() == q]
-    tier = exact_symbol or exact_name or candidates
+    exact_name = [
+        p for p in candidates
+        if " ".join(p["name"].lower().split()) == q
+    ]
+    # Exact-match or not-found (v9, judges' notes): a made-up symbol
+    # must return not-found, never unrelated candidates. Search engines
+    # happily return SOL pools for nonsense queries; only exact symbol
+    # or exact name matches may resolve or be listed as ambiguous.
+    tier = exact_symbol or exact_name
     tier.sort(key=_rank_key, reverse=True)
     if not tier:
         return {"query": query, "status": "not_found", "error": None,
@@ -1378,8 +1627,10 @@ def format_symbol_lookup(result: dict[str, Any]) -> str:
             )
         elif lookup["status"] == "not_found":
             lines.append(
-                f"DexScreener search found no Solana token matching `{query}`. "
-                "Check the spelling, or paste the mint address instead."
+                f"**Not found** — no Solana token with exact symbol or "
+                f"name `{query}`. I do not substitute unrelated tokens. "
+                "Check the spelling, or paste the mint address instead. "
+                f"Data as of {result.get('data_as_of', _data_as_of())}."
             )
         elif lookup["status"] == "ambiguous":
             if lang == "fa":
@@ -1398,12 +1649,13 @@ def format_symbol_lookup(result: dict[str, Any]) -> str:
             for cand in lookup["candidates"]:
                 lines.append(
                     f"| {cand['symbol']} | {cand['name']} | "
-                    f"{fmt_usd(cand['liquidity_usd'])} | `{cand['address']}` |"
+                    f"{fmt_usd(_effective_liquidity(cand))} | `{cand['address']}` |"
                 )
             lines.append("")
             lines.append(
                 "Copycat tokens reuse popular symbols; the deepest-liquidity "
-                "row is usually the original, but I will not guess for you."
+                "row is usually the original, but I will not guess for you. "
+                f"Data as of {result.get('data_as_of', _data_as_of())}."
             )
     lines.append("")
     lines.append(
@@ -1475,7 +1727,15 @@ def _pick_lines(label: str, pick: dict[str, Any]) -> list[str]:
         f"momentum {b['momentum']:.0f} · activity {b['activity']:.0f} · "
         f"maturity {b['maturity']:.0f})",
         f"   {pick['reason']}",
-        f"   Liquidity {fmt_usd(pick['liquidity_usd'])} · 24h volume "
+        f"   Liquidity {fmt_usd(pick['liquidity_usd'])}"
+        + (
+            f" effective (headline {fmt_usd(pick['headline_liquidity_usd'])}, "
+            f"only {fmt_usd(pick['quote_reserve_usd'])} "
+            f"{pick.get('quote_symbol') or 'quote'} reserve)"
+            if pick.get("headline_liquidity_usd", 0) > pick["liquidity_usd"] / 0.9
+            else ""
+        )
+        + f" · 24h volume "
         f"{fmt_usd(pick['volume24_usd'])} · 24h change {pick['price_change24']:+.1f}% · "
         f"pool age {fmt_age(pick['age_hours'])}",
     ]
@@ -1505,6 +1765,20 @@ def format_reply(result: dict[str, Any]) -> str:
             return f"{head}\n\n{_FA_HEADER}\n{rest}"
         return body
     lines = [f"### {AGENT_NAME} — Solana token research", ""]
+    # Short verdict first, receipts below (v9, judges: "concise").
+    if result["picks"]:
+        top = result["picks"][0]
+        alt = result.get("alternate")
+        alt_text = (
+            f"alternate {alt['symbol']}" if alt
+            else "no alternate clears the eligibility floor"
+        )
+        lines.append(
+            f"**Verdict:** top pick {top['symbol']} "
+            f"({top['score']:.1f}/100); {alt_text}. "
+            f"Data as of {result.get('data_as_of', _data_as_of())}."
+        )
+        lines.append("")
     if result["simulated"]:
         lines.append(
             "⚠️ **Simulated result** — live data was unavailable, so this run "
@@ -1534,6 +1808,14 @@ def format_reply(result: dict[str, Any]) -> str:
         lines.extend(alt_lines[0:2])
         if alt["risk_flags"]:
             lines.append("   ⚠️ " + " · ".join(alt["risk_flags"]))
+        lines.append("")
+    elif result["picks"]:
+        floor = fmt_usd(float(result.get("floor_liquidity_usd") or 50_000))
+        lines.append(
+            f"**No alternate** — nothing else clears the {floor} "
+            "eligibility floor with no trap flags, so nothing "
+            "below-floor is suggested."
+        )
         lines.append("")
 
     excluded = result.get("excluded") or []

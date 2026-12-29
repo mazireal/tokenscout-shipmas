@@ -17,6 +17,35 @@ financial advice.
 
 Refinements it understands: `top 5`, `liquidity over 50k`, `safer picks`.
 
+## v9 — judge fixes (2026-12-29)
+
+Merry Shipmas judges praised the structure (name lookup, side-by-side
+compare with mints/scores/source links, same-symbol disambiguation,
+excluded candidates with reasons) and caught three trust failures.
+v9 fixes them, in their order:
+
+1. **Trap flags first.** Copycat names/symbols impersonating established
+   tokens (canonical-mint registry; the judges' fake 8-day-old
+   "SOLANA"), headline liquidity that is mostly the token itself
+   ($1.18B headline vs ~$7.1k USDC quote reserve — scoring, floors and
+   display now use *effective* liquidity = min(headline, 2 × quote
+   reserve)), almost-no-trading pools (<25 trades/24h), and young pools
+   (<14d) are flagged. A trap-flagged pool never ranks as a pick or
+   alternate; it appears in Excluded with the trap reason, and its
+   deep-dive verdict is `avoid`.
+2. **Exact-match or not-found.** A made-up symbol returns a clear
+   not-found, never unrelated candidates. The alternate must clear the
+   same eligibility floor as the picks — no $21k suggestion under a
+   $50k floor; if nothing clears it, the reply says so.
+3. **Short verdicts.** Every reply leads with a one-line verdict and an
+   explicit `Data as of … UTC` timestamp; receipts (table, breakdown,
+   flags, links) follow.
+
+Not yet covered (DexScreener does not expose them): mint/freeze
+authority and holder concentration. Next step is a Solana RPC check
+for mint authority plus a holder-concentration source, and the
+judges' suggestion to have 5 traders audit picks for a week.
+
 ## Assumptions
 
 - Small local stack: Python 3.10+ stdlib for the tool, demo, and tests;

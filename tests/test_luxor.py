@@ -114,7 +114,10 @@ class TestSandboxJobContract(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(out["ok"])
         self.assertEqual(out["picks"][0]["symbol"], "AAA")
-        self.assertEqual(out["alternate"]["symbol"], "BBB")
+        # v9 (judges): BBB ($5k) is below the $50k floor, so it must not
+        # be suggested as the alternate; it belongs in excluded.
+        self.assertIsNone(out["alternate"])
+        self.assertIn("BBB", [e["symbol"] for e in out["excluded"]])
 
 
 if __name__ == "__main__":
