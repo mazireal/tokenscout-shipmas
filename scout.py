@@ -40,6 +40,18 @@ What it does
    never unrelated candidates. The alternate must clear the same
    eligibility floor as the picks. Every reply leads with a short
    verdict and an explicit data timestamp, receipts below.
+10. Contract-security hard flags (v10): mint/freeze authority still
+    active, holder concentration (top-10 share), non-transferable
+    (honeypot) tokens, transfer tax, creator share, and locked-LP
+    percentage are checked from free no-key sources (GoPlus Solana
+    token security + RugCheck summary; GeckoTerminal's free token
+    info exposes no security fields and CoinGecko's onchain
+    megafilter needs a key, so fields those would have supplied are
+    reported unavailable, never guessed). Hard security flags are
+    trap flags: the token never ranks as a pick or alternate and its
+    verdict is avoid. Authority flags are hard only on young/thin
+    pools — an established token with a live mint authority (e.g. a
+    stablecoin issuer) gets a risk flag, not a trap verdict.
 
 Scoring model (100 points, every component shown to the user)
 -------------------------------------------------------------
@@ -74,6 +86,17 @@ DEXSCREENER_SEARCH_URL = "https://api.dexscreener.com/latest/dex/search?q={query
 DEXSCREENER_BOOSTS_URL = "https://api.dexscreener.com/token-boosts/top/v1"
 DEXSCREENER_PROFILES_URL = "https://api.dexscreener.com/token-profiles/latest/v1"
 DEXSCREENER_TOKENS_URL = "https://api.dexscreener.com/latest/dex/tokens/{addresses}"
+# Contract-security sources (v10), both free and keyless. GeckoTerminal's
+# free token-info endpoint was checked live 2026-12-30 and exposes no
+# security fields; CoinGecko's onchain pools megafilter (honeypot/tax
+# filters) requires an API key, so those fields come from GoPlus /
+# RugCheck here and anything still missing is reported unavailable.
+GOPLUS_SOLANA_SECURITY_URL = (
+    "https://api.gopluslabs.io/api/v1/solana/token_security"
+    "?contract_addresses={address}"
+)
+RUGCHECK_SUMMARY_URL = "https://api.rugcheck.xyz/v1/tokens/{address}/report/summary"
+SECURITY_TIMEOUT_SECONDS = 4.0
 LIVE_TIMEOUT_SECONDS = 6.0
 DEFAULT_TOP_N = 3
 MAX_TOP_N = 10
@@ -361,6 +384,307 @@ def score_pool(pool: dict[str, Any], now_ms: int) -> dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------------
+# Contract security (v10): mint/freeze authority, holder concentration,
+# honeypot / transfer tax, creator share, locked LP. Free no-key
+# sources only; a field no source supplies stays None and is listed in
+# "unavailable" — never guessed, never treated as safe.
+# --------------------------------------------------------------------------
+
+_SECURITY_FIELDS = (
+    "mint_authority_active", "freeze_authority_active", "non_transferable",
+    "transfer_fee_pct", "top10_holder_pct", "creator_pct", "lp_locked_pct",
+)
+
+
+def _status_bool(value: Any) -> Optional[bool]:
+    """GoPlus authority status: "1" active, "0" renounced, else unknown."""
+    if isinstance(value, dict):
+        value = value.get("status")
+    if str(value) == "1":
+        return True
+    if str(value) == "0":
+        return False
+    return None
+
+
+def _pct_sum(entries: Any) -> Optional[float]:
+    """Sum GoPlus percent fractions (0.1094 = 10.94%) into a percentage."""
+    if not isinstance(entries, list) or not entries:
+        return None
+    total = 0.0
+    seen = False
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("percent") is not None:
+            try:
+                total += float(entry["percent"])
+                seen = True
+            except (TypeError, ValueError):
+                continue
+    return round(total * 100, 1) if seen else None
+
+
+def parse_goplus_security(payload: Any, address: str) -> Optional[dict[str, Any]]:
+    """Normalize a GoPlus Solana token-security payload; None if absent."""
+    if not isinstance(payload, dict):
+        return None
+    result = (payload.get("result") or {}).get(address)
+    if not isinstance(result, dict) or not result:
+        return None
+    transfer_fee_pct: Optional[float] = None
+    fee = result.get("transfer_fee")
+    if isinstance(fee, dict) and fee:
+        if fee.get("transfer_fee_basis_points") is not None:
+            transfer_fee_pct = float(fee["transfer_fee_basis_points"]) / 100
+        elif fee.get("fee_rate") is not None:
+            transfer_fee_pct = float(fee["fee_rate"]) * 100
+        elif fee.get("percent") is not None:
+            transfer_fee_pct = float(fee["percent"]) * 100
+    elif isinstance(fee, dict):
+        transfer_fee_pct = 0.0  # checked: no transfer fee configured
+    holder_count = result.get("holder_count")
+    return {
+        "mint_authority_active": _status_bool(result.get("mintable")),
+        "freeze_authority_active": _status_bool(result.get("freezable")),
+        "non_transferable": _status_bool(result.get("non_transferable")),
+        "transfer_fee_pct": transfer_fee_pct,
+        "top10_holder_pct": _pct_sum(result.get("holders")),
+        "creator_pct": _pct_sum(result.get("creators")),
+        "holder_count": int(holder_count) if str(holder_count).isdigit() else None,
+        "metadata_mutable": _status_bool(result.get("metadata_mutable")),
+    }
+
+
+def parse_rugcheck_summary(payload: Any) -> Optional[dict[str, Any]]:
+    """Normalize a RugCheck report summary; None if absent."""
+    if not isinstance(payload, dict) or "lpLockedPct" not in payload:
+        return None
+    risks = []
+    for risk in payload.get("risks") or []:
+        if isinstance(risk, dict) and risk.get("name"):
+            risks.append({
+                "name": str(risk["name"]),
+                "level": str(risk.get("level") or ""),
+                "value": str(risk.get("value") or ""),
+            })
+    lp_locked = payload.get("lpLockedPct")
+    return {
+        "lp_locked_pct": round(float(lp_locked), 1) if lp_locked is not None else None,
+        "rugcheck_risks": risks,
+        "rugcheck_score_normalised": payload.get("score_normalised"),
+    }
+
+
+def merge_security(
+    goplus: Optional[dict[str, Any]], rugcheck: Optional[dict[str, Any]]
+) -> Optional[dict[str, Any]]:
+    """Merge security sources; None when neither answered."""
+    if goplus is None and rugcheck is None:
+        return None
+    merged: dict[str, Any] = {field: None for field in _SECURITY_FIELDS}
+    merged.update({
+        "holder_count": None, "metadata_mutable": None,
+        "rugcheck_risks": [], "rugcheck_score_normalised": None,
+        "sources": [],
+    })
+    if goplus is not None:
+        merged.update(goplus)
+        merged["sources"].append("GoPlus")
+    if rugcheck is not None:
+        merged.update(rugcheck)
+        merged["sources"].append("RugCheck")
+    merged["unavailable"] = [
+        field for field in _SECURITY_FIELDS if merged.get(field) is None
+    ]
+    return merged
+
+
+def fetch_security(
+    address: str, timeout: float = SECURITY_TIMEOUT_SECONDS
+) -> Optional[dict[str, Any]]:
+    """Live security check for one mint; None when no source answers."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _safe(url: str) -> Any:
+        try:
+            return _dex_get_json(url, timeout)
+        except Exception:
+            return None
+
+    urls = [
+        GOPLUS_SOLANA_SECURITY_URL.format(address=address),
+        RUGCHECK_SUMMARY_URL.format(address=address),
+    ]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        goplus_payload, rugcheck_payload = executor.map(_safe, urls)
+    return merge_security(
+        parse_goplus_security(goplus_payload, address),
+        parse_rugcheck_summary(rugcheck_payload),
+    )
+
+
+def enrich_security(
+    pools: list[dict[str, Any]],
+    *,
+    limit: int = 8,
+    security_fetcher: Optional[Callable[[str], Optional[dict[str, Any]]]] = None,
+) -> None:
+    """
+    Attach security data to the pools that could actually be picked.
+
+    Only the deepest-liquidity candidates are checked (bounded calls,
+    inside the agent's latency guard); a pool without security data is
+    judged on the other checks and never assumed safe.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    candidates = [
+        p for p in sorted(pools, key=_effective_liquidity, reverse=True)
+        if len(str(p.get("address") or "")) >= 32
+        and _effective_liquidity(p) >= 10_000
+    ][:limit]
+    if not candidates:
+        return
+    fetcher = security_fetcher or fetch_security
+
+    def _one(pool: dict[str, Any]) -> None:
+        try:
+            security = fetcher(str(pool["address"]))
+        except Exception:
+            security = None
+        if security is not None:
+            pool["security"] = security
+
+    with ThreadPoolExecutor(max_workers=min(8, len(candidates))) as executor:
+        list(executor.map(_one, candidates))
+
+
+def security_flags(
+    security: Optional[dict[str, Any]], age_hours: float, txns: int
+) -> tuple[list[str], list[str]]:
+    """
+    (hard trap flags, risk flags) from contract-security data (v10).
+
+    Hard = never a pick/alternate, verdict avoid: non-transferable
+    (honeypot), mint/freeze authority live on a young or thin pool,
+    top-10 holders controlling half the supply, creator holding a
+    fifth, transfer tax of 10%+, or a RugCheck danger naming a rugged
+    creator / honeypot / scam. The same authority on an established,
+    actively traded pool is a risk flag instead — stablecoin issuers
+    legitimately keep mint authority, and flagging them as traps
+    would be its own trust failure.
+    """
+    if not security:
+        return [], []
+    hard: list[str] = []
+    risk: list[str] = []
+    young_or_thin = age_hours < 30 * 24 or txns < 100
+    if security.get("non_transferable"):
+        hard.append(
+            "Honeypot trap — token is non-transferable; buyers cannot "
+            "move or sell it"
+        )
+    if security.get("freeze_authority_active"):
+        if young_or_thin:
+            hard.append(
+                "Freeze-authority trap — issuer can freeze holder "
+                f"accounts and the pool is {fmt_age(age_hours)} old with "
+                f"{txns} trades in 24h"
+            )
+        else:
+            risk.append(
+                "Freeze authority still active — issuer can freeze "
+                "holder accounts"
+            )
+    if security.get("mint_authority_active"):
+        if young_or_thin:
+            hard.append(
+                "Mint-authority trap — issuer can mint unlimited new "
+                f"supply and the pool is {fmt_age(age_hours)} old with "
+                f"{txns} trades in 24h"
+            )
+        else:
+            risk.append(
+                "Mint authority still active — supply can be increased "
+                "by the issuer"
+            )
+    top10 = security.get("top10_holder_pct")
+    if top10 is not None and top10 >= 50:
+        hard.append(
+            f"Holder-concentration trap — top 10 holders control "
+            f"{top10:.1f}% of supply"
+        )
+    elif top10 is not None and top10 >= 30:
+        risk.append(f"Top 10 holders control {top10:.1f}% of supply")
+    creator = security.get("creator_pct")
+    if creator is not None and creator >= 20:
+        hard.append(f"Creator-share trap — creator holds {creator:.1f}% of supply")
+    elif creator is not None and creator >= 10:
+        risk.append(f"Creator holds {creator:.1f}% of supply")
+    fee = security.get("transfer_fee_pct")
+    if fee is not None and fee >= 10:
+        hard.append(
+            f"Transfer-tax trap — {fee:.1f}% fee on every transfer"
+        )
+    elif fee is not None and fee > 0:
+        risk.append(f"Transfer tax {fee:.1f}% on every transfer")
+    lp_locked = security.get("lp_locked_pct")
+    if lp_locked is not None and lp_locked < 50 and age_hours < 30 * 24:
+        risk.append(
+            f"Only {lp_locked:.1f}% of liquidity is locked/burned — "
+            "the rest can be pulled"
+        )
+    if security.get("metadata_mutable") and young_or_thin:
+        risk.append("Token metadata is mutable — name/symbol can be changed")
+    for entry in security.get("rugcheck_risks") or []:
+        name, level = entry["name"], entry["level"].lower()
+        if "mutable metadata" in name.lower() and not young_or_thin:
+            continue  # established tokens: noise, already gated above
+        label = f"RugCheck: {name}" + (f" ({entry['value']})" if entry["value"] else "")
+        lowered = name.lower()
+        if level == "danger" and any(
+            word in lowered for word in ("rugged", "honeypot", "scam")
+        ):
+            hard.append(f"{label} — danger")
+        elif level in ("danger", "warn") and len(risk) < 8:
+            risk.append(label)
+    return hard, risk
+
+
+def _security_line(security: Optional[dict[str, Any]]) -> str:
+    """Compact one-line security receipt; unavailable fields named."""
+    if not security:
+        return (
+            "Security: unavailable from free sources (GoPlus/RugCheck "
+            "did not answer) — not checked, not assumed safe"
+        )
+
+    def _auth(value: Optional[bool]) -> str:
+        return "active" if value else ("renounced" if value is False else "unknown")
+
+    parts = [
+        f"mint authority {_auth(security.get('mint_authority_active'))}",
+        f"freeze authority {_auth(security.get('freeze_authority_active'))}",
+    ]
+    if security.get("top10_holder_pct") is not None:
+        parts.append(f"top-10 holders {security['top10_holder_pct']:.1f}%")
+    if security.get("creator_pct") is not None:
+        parts.append(f"creator {security['creator_pct']:.1f}%")
+    if security.get("lp_locked_pct") is not None:
+        parts.append(f"LP locked/burned {security['lp_locked_pct']:.1f}%")
+    if security.get("transfer_fee_pct") is not None:
+        parts.append(f"transfer tax {security['transfer_fee_pct']:.1f}%")
+    if security.get("holder_count") is not None:
+        parts.append(f"{security['holder_count']:,} holders")
+    line = "Security (" + "/".join(security.get("sources") or ["free sources"]) + "): "
+    line += " · ".join(parts)
+    if security.get("unavailable"):
+        line += "; unavailable: " + ", ".join(
+            field.replace("_", " ") for field in security["unavailable"]
+        )
+    return line
+
+
 def trap_flags(pool: dict[str, Any], scored: dict[str, Any]) -> list[str]:
     """
     Hard trap flags (v9, judges' notes). A pool with any of these must
@@ -396,6 +720,9 @@ def trap_flags(pool: dict[str, Any], scored: dict[str, Any]) -> list[str]:
             f"Almost no trading — {txns} buys+sells in 24h; activity is "
             "too thin to trust the price"
         )
+    # Contract-security hard flags (v10) are trap flags.
+    hard_security, _ = security_flags(pool.get("security"), age, txns)
+    flags.extend(hard_security)
     return flags
 
 
@@ -411,6 +738,8 @@ def risk_flags(pool: dict[str, Any], scored: dict[str, Any]) -> list[str]:
     sells = int(pool.get("sells24") or 0)
     fdv = float(pool.get("fdv_usd") or 0)
     flags: list[str] = trap_flags(pool, scored)
+    _, security_risk = security_flags(pool.get("security"), age, txns)
+    flags.extend(security_risk)
     copycat = _copycat_of(pool)
     if copycat and not any(f.startswith("Copycat trap") for f in flags):
         flags.append(
@@ -668,6 +997,7 @@ def rank_pools(
             "reason": reason_line(pool, s),
             "risk_flags": risk_flags(pool, s),
             "trap_flags": trap_flags(pool, s),
+            "security": pool.get("security"),
             # Effective liquidity everywhere a threshold applies.
             "liquidity_usd": _effective_liquidity(pool),
             "headline_liquidity_usd": float(pool.get("liquidity_usd") or 0),
@@ -796,6 +1126,7 @@ def run_research(
     fetcher: Optional[Callable[[], list[dict[str, Any]]]] = None,
     pair_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
     search_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
+    security_fetcher: Optional[Callable[[str], Optional[dict[str, Any]]]] = None,
     now_ms: Optional[int] = None,
 ) -> dict[str, Any]:
     """
@@ -815,10 +1146,14 @@ def run_research(
             if len(addresses) >= 2:
                 result = compare_tokens(
                     addresses[0], addresses[1],
-                    pair_fetcher=pair_fetcher, now_ms=now_ms,
+                    pair_fetcher=pair_fetcher,
+                    security_fetcher=security_fetcher, now_ms=now_ms,
                 )
             else:
-                result = deep_dive(addresses[0], pair_fetcher=pair_fetcher, now_ms=now_ms)
+                result = deep_dive(
+                    addresses[0], pair_fetcher=pair_fetcher,
+                    security_fetcher=security_fetcher, now_ms=now_ms,
+                )
         elif len(addresses) >= 2:
             stub = lambda a: {  # noqa: E731
                 "kind": "deep_dive", "address": a, "found": False,
@@ -891,11 +1226,15 @@ def run_research(
         if symbol_request["action"] == "compare":
             result = compare_tokens(
                 resolved[0], resolved[1],
-                pair_fetcher=pair_fetcher, now_ms=now_ms,
+                pair_fetcher=pair_fetcher,
+                security_fetcher=security_fetcher, now_ms=now_ms,
             )
             result["extra_addresses"] = 0
         else:
-            result = deep_dive(resolved[0], pair_fetcher=pair_fetcher, now_ms=now_ms)
+            result = deep_dive(
+                resolved[0], pair_fetcher=pair_fetcher,
+                security_fetcher=security_fetcher, now_ms=now_ms,
+            )
             result["extra_addresses"] = 0
         result["resolved_from"] = symbols
         return _finish(result)
@@ -927,6 +1266,11 @@ def run_research(
         pools = _sample_pools(now_ms)
         source = "sample"
         simulated = True
+
+    if not simulated:
+        # Contract-security hard flags (v10) on the pickable candidates
+        # only; sample data is never enriched with live security data.
+        enrich_security(pools, security_fetcher=security_fetcher)
 
     ranked = rank_pools(
         pools,
@@ -1003,6 +1347,7 @@ def deep_dive(
     address: str,
     *,
     pair_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
+    security_fetcher: Optional[Callable[[str], Optional[dict[str, Any]]]] = None,
     now_ms: Optional[int] = None,
 ) -> dict[str, Any]:
     """
@@ -1027,6 +1372,15 @@ def deep_dive(
     if not pools:
         return {"kind": "deep_dive", "address": address, "found": False, "error": None}
     pool = max(pools, key=_effective_liquidity)  # deepest effective liquidity
+    # Contract security (v10). Live by default; injected pair fixtures
+    # stay offline unless a security fetcher is injected too.
+    if "security" not in pool and (security_fetcher is not None or pair_fetcher is None):
+        try:
+            security = (security_fetcher or fetch_security)(address)
+        except Exception:
+            security = None
+        if security is not None:
+            pool["security"] = security
     scored = score_pool(pool, now_ms)
     flags = risk_flags(pool, scored)
     verdict, verdict_reason = _verdict(pool, scored, flags)
@@ -1044,6 +1398,7 @@ def deep_dive(
         "reason": reason_line(pool, scored),
         "risk_flags": flags,
         "trap_flags": trap_flags(pool, scored),
+        "security": pool.get("security"),
         "verdict": verdict,
         "verdict_reason": verdict_reason,
     }
@@ -1124,6 +1479,7 @@ def format_deep_dive(result: dict[str, Any]) -> str:
         + (f" on {pool['dex']}" if pool.get("dex") else "")
         + "."
     )
+    lines.append("   " + _security_line(result.get("security")) + ".")
     if result["risk_flags"]:
         lines.append("   ⚠️ " + " · ".join(result["risk_flags"]))
     else:
@@ -1194,6 +1550,7 @@ def compare_tokens(
     address_b: str,
     *,
     pair_fetcher: Optional[Callable[[str], list[dict[str, Any]]]] = None,
+    security_fetcher: Optional[Callable[[str], Optional[dict[str, Any]]]] = None,
     now_ms: Optional[int] = None,
 ) -> dict[str, Any]:
     """Head-to-head report on two mints. Honest failure if either is unknown."""
@@ -1201,7 +1558,10 @@ def compare_tokens(
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         left, right = executor.map(
-            lambda a: deep_dive(a, pair_fetcher=pair_fetcher, now_ms=now_ms),
+            lambda a: deep_dive(
+                a, pair_fetcher=pair_fetcher,
+                security_fetcher=security_fetcher, now_ms=now_ms,
+            ),
             (address_a, address_b),
         )
     result: dict[str, Any] = {
@@ -1241,6 +1601,8 @@ def _compare_cell(result: dict[str, Any], key: str) -> str:
         return result["verdict"]
     if key == "flags":
         return " · ".join(result["risk_flags"]) if result["risk_flags"] else "none"
+    if key == "security":
+        return _security_line(result.get("security"))
     return ""
 
 
@@ -1305,7 +1667,7 @@ def format_compare(result: dict[str, Any]) -> str:
         ("Price", "price"), ("Liquidity", "liquidity"), ("FDV", "fdv"),
         ("24h volume", "volume"), ("24h change", "change"),
         ("Pool age", "age"), ("Score", "score"), ("Verdict", "verdict"),
-        ("Risk flags", "flags"),
+        ("Security", "security"), ("Risk flags", "flags"),
     ):
         lines.append(
             f"| {label} | {_compare_cell(left, key)} | {_compare_cell(right, key)} |"
@@ -1748,6 +2110,8 @@ def _pick_lines(label: str, pick: dict[str, Any]) -> list[str]:
         f"{fmt_usd(pick['volume24_usd'])} · 24h change {pick['price_change24']:+.1f}% · "
         f"pool age {fmt_age(pick['age_hours'])}",
     ]
+    if pick.get("security"):
+        lines.append("   " + _security_line(pick["security"]) + ".")
     if pick["risk_flags"]:
         lines.append("   ⚠️ " + " · ".join(pick["risk_flags"]))
     else:

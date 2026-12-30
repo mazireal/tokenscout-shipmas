@@ -46,6 +46,37 @@ authority and holder concentration. Next step is a Solana RPC check
 for mint authority plus a holder-concentration source, and the
 judges' suggestion to have 5 traders audit picks for a week.
 
+## v10 — contract-security hard flags (2026-12-30)
+
+The v9 gap is closed without a paid key. GeckoTerminal's free
+token-info endpoint was checked live and exposes no security fields,
+and CoinGecko's onchain pools megafilter (honeypot/tax filters)
+requires an API key, so v10 reads two free keyless sources instead:
+**GoPlus** Solana token security (mint/freeze authority,
+non-transferable, transfer fee, top-10 holder share, creator share,
+holder count) and **RugCheck** report summary (locked/burned LP
+percentage, named risks). Anything no source supplies is listed as
+unavailable in the reply — never guessed, never assumed safe.
+
+Hard flags are trap flags (never a pick or alternate, verdict
+`avoid`, excluded with the reason): non-transferable (honeypot)
+tokens; mint or freeze authority still active on a young (<30d) or
+thin (<100 trades/24h) pool; top-10 holders controlling ≥50% of
+supply; creator holding ≥20%; transfer tax ≥10%; RugCheck danger
+naming a rugged creator, honeypot, or scam. The same authority on an
+established, actively traded pool is a risk flag instead —
+stablecoin issuers legitimately keep mint authority. Softer signals
+(top-10 ≥30%, creator ≥10%, any transfer tax, <50% LP locked on a
+young pool, mutable metadata on a young pool) are risk flags with
+their trigger values. Every deep-dive, compare, and scan pick now
+carries a one-line security receipt with its sources.
+
+Live check 2026-12-30: BONK — mint/freeze renounced, top-10 holders
+40.5%, LP locked/burned 37.6%, 1,012,279 holders, verdict `watch`;
+a boosted pump.fun token whose creator has a history of rugged
+tokens — verdict `avoid` with that danger as the deciding reason.
+93 offline tests pass (81 from v9 + 12 new security tests).
+
 ## Assumptions
 
 - Small local stack: Python 3.10+ stdlib for the tool, demo, and tests;

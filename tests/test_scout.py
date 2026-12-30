@@ -1216,5 +1216,173 @@ class TestExcludedNearMisses(unittest.TestCase):
         result = scout.compare_tokens(MINT, MINT_B, pair_fetcher=fetcher, now_ms=NOW_MS)
         self.assertNotIn("**Excluded:**", scout.format_reply(result))
 
+def _goplus_payload(address=MINT, **over):
+    result = {
+        "mintable": {"authority": [], "status": "0"},
+        "freezable": {"authority": [], "status": "0"},
+        "non_transferable": "0",
+        "transfer_fee": {},
+        "holders": [{"percent": "0.05"}, {"percent": "0.04"}],
+        "creators": [],
+        "holder_count": "12345",
+        "metadata_mutable": {"status": "0"},
+    }
+    result.update(over)
+    return {"code": 1, "message": "ok", "result": {address: result}}
+
+
+def _rugcheck_payload(**over):
+    payload = {"risks": [], "score": 1, "score_normalised": 1, "lpLockedPct": 100}
+    payload.update(over)
+    return payload
+
+
+def _security(**over):
+    base = scout.merge_security(
+        scout.parse_goplus_security(_goplus_payload(), MINT),
+        scout.parse_rugcheck_summary(_rugcheck_payload()),
+    )
+    base.update(over)
+    return base
+
+
+class TestSecurityV10(unittest.TestCase):
+    """v10: contract-security hard flags from free no-key sources."""
+
+    def test_parse_goplus_and_rugcheck(self):
+        sec = _security()
+        self.assertFalse(sec["mint_authority_active"])
+        self.assertFalse(sec["freeze_authority_active"])
+        self.assertFalse(sec["non_transferable"])
+        self.assertEqual(sec["transfer_fee_pct"], 0.0)
+        self.assertEqual(sec["top10_holder_pct"], 9.0)
+        self.assertIsNone(sec["creator_pct"])  # empty creators = unavailable
+        self.assertEqual(sec["lp_locked_pct"], 100.0)
+        self.assertEqual(sec["sources"], ["GoPlus", "RugCheck"])
+        self.assertIn("creator_pct", sec["unavailable"])
+
+    def test_unavailable_never_guessed(self):
+        self.assertIsNone(scout.merge_security(None, None))
+        self.assertIsNone(scout.parse_goplus_security({"result": {}}, MINT))
+        self.assertIsNone(scout.parse_rugcheck_summary({"risks": []}))
+        line = scout._security_line(None)
+        self.assertIn("unavailable", line)
+        self.assertIn("not assumed safe", line)
+        hard, risk = scout.security_flags(None, age_hours=1, txns=1)
+        self.assertEqual((hard, risk), ([], []))
+
+    def test_honeypot_is_hard_trap(self):
+        sec = _security(non_transferable=True)
+        hard, _ = scout.security_flags(sec, age_hours=400 * 24, txns=5000)
+        self.assertTrue(any(f.startswith("Honeypot trap") for f in hard))
+
+    def test_mint_authority_young_pool_hard_established_risk(self):
+        sec = _security(mint_authority_active=True)
+        hard, _ = scout.security_flags(sec, age_hours=8 * 24, txns=7)
+        self.assertTrue(any(f.startswith("Mint-authority trap") for f in hard))
+        # Established + actively traded (stablecoin-issuer pattern):
+        # risk flag only, never a trap verdict.
+        hard, risk = scout.security_flags(sec, age_hours=400 * 24, txns=5000)
+        self.assertEqual(hard, [])
+        self.assertTrue(any("Mint authority still active" in f for f in risk))
+
+    def test_freeze_authority_young_pool_hard(self):
+        sec = _security(freeze_authority_active=True)
+        hard, _ = scout.security_flags(sec, age_hours=2 * 24, txns=500)
+        self.assertTrue(any(f.startswith("Freeze-authority trap") for f in hard))
+
+    def test_holder_concentration_and_creator_and_tax(self):
+        sec = _security(top10_holder_pct=62.5, creator_pct=25.0,
+                        transfer_fee_pct=15.0)
+        hard, _ = scout.security_flags(sec, age_hours=400 * 24, txns=5000)
+        self.assertTrue(any("top 10 holders control 62.5%" in f for f in hard))
+        self.assertTrue(any(f.startswith("Creator-share trap") for f in hard))
+        self.assertTrue(any(f.startswith("Transfer-tax trap") for f in hard))
+        sec = _security(top10_holder_pct=35.0, creator_pct=12.0,
+                        transfer_fee_pct=3.0, lp_locked_pct=20.0)
+        hard, risk = scout.security_flags(sec, age_hours=10 * 24, txns=500)
+        self.assertEqual(hard, [])
+        self.assertTrue(any("35.0%" in f for f in risk))
+        self.assertTrue(any("Only 20.0% of liquidity" in f for f in risk))
+
+    def test_rugcheck_danger_rugged_creator_hard(self):
+        sec = _security(rugcheck_risks=[{
+            "name": "Creator history of rugged tokens",
+            "level": "danger", "value": "",
+        }])
+        hard, _ = scout.security_flags(sec, age_hours=400 * 24, txns=5000)
+        self.assertTrue(any("RugCheck: Creator history" in f for f in hard))
+
+    def test_hard_security_pool_never_pick_or_alternate(self):
+        def pool(symbol, address, security=None):
+            p = {
+                "symbol": symbol, "name": symbol, "dex": "raydium",
+                "address": address, "liquidity_usd": 500_000,
+                "volume24_usd": 900_000, "price_change24": 2.0,
+                "buys24": 2000, "sells24": 1800, "fdv_usd": 5_000_000,
+                "pair_created_ms": NOW_MS - 90 * 86_400_000, "url": "",
+            }
+            if security is not None:
+                p["security"] = security
+            return p
+
+        trap = pool("TRAPX", "TrapMint1111111111111111111111111111111111",
+                    _security(non_transferable=True))
+        clean = [
+            pool(f"CLEAN{i}", f"CleanMint{i}11111111111111111111111111111111")
+            for i in range(4)
+        ]
+        ranked = scout.rank_pools([trap] + clean, top_n=3, now_ms=NOW_MS)
+        symbols = [p["symbol"] for p in ranked["picks"]]
+        self.assertNotIn("TRAPX", symbols)
+        self.assertNotEqual(
+            (ranked["alternate"] or {}).get("symbol"), "TRAPX"
+        )
+        excluded = {e["symbol"]: e["reason"] for e in ranked["excluded"]}
+        self.assertIn("Honeypot trap", excluded["TRAPX"])
+
+    def test_deep_dive_honeypot_verdict_avoid_with_receipt(self):
+        result = scout.deep_dive(
+            MINT, pair_fetcher=lambda a: [_fixture_pair()],
+            security_fetcher=lambda a: _security(non_transferable=True),
+            now_ms=NOW_MS,
+        )
+        self.assertEqual(result["verdict"], "avoid")
+        reply = scout.format_reply(result)
+        self.assertIn("Honeypot trap", reply)
+        self.assertIn("Security (GoPlus/RugCheck):", reply)
+        self.assertIn("mint authority renounced", reply)
+        self.assertIn("Data as of", reply)
+
+    def test_deep_dive_clean_security_stays_calm(self):
+        result = scout.deep_dive(
+            MINT, pair_fetcher=lambda a: [_fixture_pair()],
+            security_fetcher=lambda a: _security(),
+            now_ms=NOW_MS,
+        )
+        self.assertEqual(result["verdict"], "calm candidate")
+        self.assertIn("top-10 holders 9.0%", scout.format_reply(result))
+
+    def test_deep_dive_security_unavailable_is_stated(self):
+        result = scout.deep_dive(
+            MINT, pair_fetcher=lambda a: [_fixture_pair()],
+            security_fetcher=lambda a: None,
+            now_ms=NOW_MS,
+        )
+        self.assertIsNone(result["security"])
+        self.assertIn("not assumed safe", scout.format_reply(result))
+
+    def test_hosted_security_matches(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(__file__), "..", "hosted", "agent.py")
+        spec = importlib.util.spec_from_file_location("hosted_agent_v10", path)
+        hosted = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hosted)
+        hard, _ = hosted.security_flags(
+            _security(non_transferable=True), age_hours=400 * 24, txns=5000
+        )
+        self.assertTrue(any(f.startswith("Honeypot trap") for f in hard))
+
+
 if __name__ == "__main__":
     unittest.main()
